@@ -28,6 +28,38 @@ def http_json(url, params, tries=3, timeout=25):
     return None
 
 
+def http_json_paged(url, params, tries=3, timeout=25, max_pages=120):
+    """东财 clist 每页最多 100 条（pz 再大也只给 100），必须翻页才拿得到全量"""
+    items = []
+    seen = set()
+    for page in range(1, max_pages + 1):
+        payload = http_json(
+            url,
+            {**params, "pn": str(page), "pz": "100"},
+            tries=tries,
+            timeout=timeout,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            break
+        diff = data.get("diff") or []
+        if not diff:
+            break
+        for item in diff:
+            key = item.get("f12")
+            if key in seen:
+                continue
+            if key:
+                seen.add(key)
+            items.append(item)
+        total = int(data.get("total") or 0)
+        if total and len(items) >= total:
+            break
+        if len(diff) < 100:
+            break
+    return items
+
+
 def load_concept_boards(strict=False, tries=3, timeout=25):
     """Return Eastmoney concept-board codes and names."""
     global _CONCEPT_BOARDS, _CONCEPT_CODE_SET
@@ -42,11 +74,9 @@ def load_concept_boards(strict=False, tries=3, timeout=25):
                 raise RuntimeError("未能加载东财概念板块列表")
             return _CONCEPT_BOARDS
 
-        payload = http_json(
+        payload_items = http_json_paged(
             "https://push2.eastmoney.com/api/qt/clist/get",
             {
-                "pn": "1",
-                "pz": "600",
                 "po": "1",
                 "np": "1",
                 "fltt": "2",
@@ -58,11 +88,10 @@ def load_concept_boards(strict=False, tries=3, timeout=25):
             tries=tries,
             timeout=timeout,
         )
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if strict and not isinstance(data, dict):
+        if strict and not payload_items:
             raise RuntimeError("未能加载东财概念板块列表")
         boards = {}
-        for item in ((data or {}).get("diff") or []):
+        for item in payload_items:
             code = item.get("f12")
             name = item.get("f14")
             if code and name:

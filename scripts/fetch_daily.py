@@ -15,9 +15,9 @@ import requests
 from supabase import create_client
 
 if __package__:
-    from .concept_data import get_stock_concepts, http_json as _http_json
+    from .concept_data import get_stock_concepts, http_json as _http_json, http_json_paged as _http_json_paged
 else:
-    from concept_data import get_stock_concepts, http_json as _http_json
+    from concept_data import get_stock_concepts, http_json as _http_json, http_json_paged as _http_json_paged
 
 # 统一使用北京时间：CI runner 默认 UTC，直接用 datetime.now() 会导致交易日错位
 try:
@@ -182,16 +182,15 @@ NAME_MAP = {}
 _NAME_MAP_LOADED = False
 
 def _load_name_map_em():
-    """东财全市场名称表（一次请求取全部 A 股），akshare 失败时兜底"""
+    """东财全市场名称表（翻页取全部 A 股，单页最多 100 条），akshare 失败时兜底"""
     url = 'https://push2.eastmoney.com/api/qt/clist/get'
     params = {
-        'pn': 1, 'pz': 6000, 'po': 0, 'np': 1, 'fltt': 2, 'invt': 2, 'fid': 'f12',
+        'po': 0, 'np': 1, 'fltt': 2, 'invt': 2, 'fid': 'f12',
         'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048',
         'fields': 'f12,f14',
         'ut': 'bd1d9ddb04089700cf9c27f6f7426281',
     }
-    data = _http_json(url, params)
-    items = ((data or {}).get('data') or {}).get('diff') or []
+    items = _http_json_paged(url, params)
     return {str(it['f12']).zfill(6): str(it['f14']).strip()
             for it in items if it.get('f12') and it.get('f14')}
 
