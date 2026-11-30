@@ -144,6 +144,10 @@ let limitupRecap = null;
 let limitupRadar = null;
 let radarRefreshing = false;
 let limitupRadarError = '';
+let livePool = null;      // 东财实时涨停池 {qdate, pool:[...]}
+let livePoolAt = 0;       // 上次成功获取的时间戳
+let livePoolError = '';
+let livePoolBusy = false;
 
 function fmt(v,d=2){return Number(v).toFixed(d)}
 
@@ -224,6 +228,92 @@ async function loadLimitupRadar(){
     limitupRadar=data&&data.length?safeParse(data[0].value,null):null;
     limitupRadarError='';
   }catch(e){limitupRadarError=e.message||String(e);console.error('加载盘中涨停雷达失败:',e);}
+}
+
+// 实时涨停池：东财接口允许浏览器跨域直连，不依赖 GitHub Actions 调度
+async function fetchLivePool(){
+  const day=todayStr().replace(/-/g,'');
+  const url='https://push2ex.eastmoney.com/getTopicZTPool'
+    +'?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=300'
+    +'&sort=fbt%3Aasc&date='+day+'&_='+Date.now();
+  const res=await fetch(url,{cache:'no-store'});
+  if(!res.ok) throw new Error('HTTP '+res.status);
+  const json=await res.json();
+  const data=json&&json.data;
+  if(!data||!Array.isArray(data.pool)) throw new Error('接口返回格式异常');
+  return data;
+}
+
+async function refreshLivePool(){
+  if(livePoolBusy||document.hidden) return;
+  livePoolBusy=true;
+  try{
+    livePool=await fetchLivePool();
+    livePoolAt=Date.now();
+    livePoolError='';
+  }catch(e){
+    livePoolError=e.message||String(e);
+    console.error('实时涨停池获取失败:',e);
+  }finally{
+    livePoolBusy=false;
+  }
+  if(cur==='limitup-live') await render();
+}
+
+function fmtFbt(v){
+  const s=String(v||0).padStart(6,'0');
+  return `${s.slice(0,2)}:${s.slice(2,4)}`;
+}
+
+function fmtYi(v){ return (Number(v||0)/100000000).toFixed(2); }
+
+function renderLiveZtCard(){
+  const pool=(livePool&&Array.isArray(livePool.pool))?livePool.pool:[];
+  const at=livePoolAt?new Date(livePoolAt):null;
+  const ageSec=at?Math.floor((Date.now()-livePoolAt)/1000):null;
+  const atText=at?at.toLocaleTimeString('zh-CN',{hour12:false}):'--';
+  const dayKey=todayStr().replace(/-/g,'');
+  const qdate=livePool&&livePool.qdate?String(livePool.qdate):'';
+  const isToday=qdate===dayKey;
+  const boardDate=qdate?`${qdate.slice(0,4)}-${qdate.slice(4,6)}-${qdate.slice(6,8)}`:'';
+  const streakStocks=pool.filter(x=>Number(x.lbc)>1).length;
+  const maxStreak=pool.reduce((m,x)=>Math.max(m,Number(x.lbc)||1),0);
+  const fundSum=pool.reduce((s,x)=>s+(Number(x.fund)||0),0);
+  const shown=[...pool]
+    .sort((a,b)=>(Number(b.lbc)-Number(a.lbc))||((a.fbt||0)-(b.fbt||0)))
+    .slice(0,100);
+  const rows=shown.map(x=>{
+    const lbc=Number(x.lbc)||1;
+    const zbc=Number(x.zbc)||0;
+    return `<tr>
+      <td>${fmtFbt(x.fbt)}</td>
+      <td><b>${recapText(x.n||x.c)}</b><span class="stock-code"> ${recapText(x.c)}</span></td>
+      <td>${lbc>1?`<span class="badge buy">${lbc}连板</span>`:'首板'}${zbc?`<span class="sub"> 炸${zbc}次</span>`:''}</td>
+      <td class="up">+${recapNumber(x.zdp)}%</td>
+      <td>${recapText(x.hybk||'未分类')}</td>
+      <td>${fmtYi(x.fund)} 亿</td>
+    </tr>`;
+  }).join('');
+  const kpis=[
+    ['实时封板',`${pool.length} 只`],
+    ['连板股',`${streakStocks} 只`],
+    ['最高连板',maxStreak?`${maxStreak} 板`:'--'],
+    ['封板资金',`${fmtYi(fundSum)} 亿`],
+  ].map(([label,value])=>`<div class="limitup-kpi"><div class="value">${value}</div><div class="label">${label}</div></div>`).join('');
+  const staleSec=ageSec!==null&&ageSec>90;
+  return `<div class="card" style="border-color:rgba(239,68,68,.45)">
+    <div class="card-title">
+      <div class="t"><span class="dot" style="background:${staleSec?'var(--gold)':'var(--up)'};box-shadow:0 0 8px var(--up)"></span>实时涨停板 ${isToday?'<span class="badge buy">LIVE</span>':''}</div>
+      <button onclick="refreshLivePool()" style="background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 9px">刷新</button>
+    </div>
+    <div class="limitup-summary-grid">${kpis}</div>
+    <div class="notice">浏览器直连东财涨停池 · 更新于 ${atText}${ageSec!==null?`（${ageSec} 秒前）`:''}${isToday?'':' · 显示的是 '+boardDate+' 收盘数据（今日尚未开盘或非交易日）'} · 停留本页时每 30 秒自动刷新</div>
+    ${livePoolError?`<div class="radar-warning">实时数据获取失败：${recapText(livePoolError)}${pool.length?'（保留上次成功数据）':''}</div>`:''}
+    ${rows?`<div class="radar-table-wrap"><table class="radar-table">
+      <thead><tr><th>首封</th><th>股票</th><th>连板</th><th>涨幅</th><th>行业</th><th>封板资金</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>${pool.length>shown.length?`<div class="notice">共 ${pool.length} 只，按连板数优先显示前 ${shown.length} 只</div>`:''}`:'<div class="notice">当前没有封板股票（未开盘、非交易日或数据源暂未更新）</div>'}
+  </div>`;
 }
 
 function todayStr(){
@@ -900,10 +990,11 @@ function renderLimitupRecap(){
 }
 
 function renderLimitupRadar(){
+  const liveCard=renderLiveZtCard();
   const radar=limitupRadar;
   if(!radar){
-    return `<div class="card"><div class="card-title"><div class="t"><span class="dot"></span>盘中涨停概念雷达</div></div>
-      <div class="loading">等待盘中扫描数据<br><span class="sub">GitHub Actions 交易时段每 5 分钟尽力更新</span></div></div>`;
+    return liveCard+`<div class="card"><div class="card-title"><div class="t"><span class="dot"></span>概念候选雷达</div></div>
+      <div class="loading">等待盘中扫描数据<br><span class="sub">GitHub Actions 交易时段尽力更新，只影响下方的概念与候选股，上面的实时涨停板不受影响</span></div></div>`;
   }
   const updated=String(radar.updated_at||'');
   const parsedAt=updated?Date.parse(`${updated.replace(' ','T')}+08:00`):NaN;
@@ -919,7 +1010,7 @@ function renderLimitupRadar(){
   const events=Array.isArray(radar.active_events)?radar.active_events:[];
   const newCodes=new Set((radar.new_events||[]).map(item=>item.code));
   const kpis=[
-    ['当前封板',`${radar.active_count||0} 只`],
+    ['扫描时封板',`${radar.active_count||0} 只`],
     ['本轮新触发',`${radar.new_count||0} 只`],
     ['跟踪概念',`${themes.length} 个`],
     ['候选股',`${themes.reduce((total,theme)=>total+(theme.candidate_count||0),0)} 只`],
@@ -979,13 +1070,13 @@ function renderLimitupRadar(){
       <tbody>${eventRows}</tbody>
     </table></div>`:'<div class="notice">当前扫描未发现封板股票，或尚未到交易时段。</div>'}
   </div>`;
-  return `<div class="card">
+  return liveCard+`<div class="card">
     <div class="card-title">
-      <div class="t"><span class="dot" style="background:${stale?'var(--gold)':'var(--up)'}"></span>盘中涨停概念雷达 · ${recapText(statusText)}</div>
+      <div class="t"><span class="dot" style="background:${stale?'var(--gold)':'var(--up)'}"></span>概念候选雷达 · ${recapText(statusText)}</div>
       <button onclick="refreshLimitupRadar()" style="background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 9px">刷新</button>
     </div>
     <div class="limitup-summary-grid">${kpis}</div>
-    <div class="notice">扫描时间 ${recapText(updated||'--')} · GitHub Actions 约每 5 分钟尽力扫描；调度可能延迟或漏跑。匹配分仅用于候选排序，不是收益概率或买入指令。${ageMinutes<Infinity?`数据已过 ${ageMinutes} 分钟`:''}</div>
+    <div class="notice">以下为 GitHub Actions 扫描结果，调度可能延迟或漏跑。上次扫描 ${recapText(updated||'--')}${ageMinutes<Infinity?`（${ageMinutes} 分钟前）`:''}；实时封板请看上方卡片。匹配分仅用于候选排序，不是收益概率或买入指令。</div>
     ${radar.message?`<div class="notice">${recapText(radar.message)}</div>`:''}
     ${limitupRadarError?`<div class="radar-warning">加载雷达数据失败：${recapText(limitupRadarError)}</div>`:''}
     ${radar.score_note?`<div class="notice" style="padding-top:0">${recapText(radar.score_note)}</div>`:''}
@@ -1485,7 +1576,7 @@ async function render(){
 function go(id){
   cur=id;
   render();
-  if(id==='limitup-live') refreshLimitupRadar();
+  if(id==='limitup-live'){ refreshLivePool(); refreshLimitupRadar(); }
   // 切回自选股时重新拉一次，避免看到打开页面时的旧快照
   if(id==='watchlist') Promise.all([loadWatchlist(),loadVolCheck()]).then(render);
 }
@@ -1569,6 +1660,7 @@ async function init(){
   await loadVolCheck();
   await loadLimitupRecap();
   await loadLimitupRadar();
+  refreshLivePool();
   await loadWatchlist();
   await loadTExtra();
   await loadTSignals();
@@ -1578,8 +1670,14 @@ async function init(){
   if(candidates.length) selectedStock = candidates[0];
   render();
   setInterval(()=>{
+    if(cur==='limitup-live') refreshLivePool();
+  },30000);
+  setInterval(()=>{
     if(cur==='limitup-live') refreshLimitupRadar();
-  },60000);
+  },180000);
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden&&cur==='limitup-live') refreshLivePool();
+  });
   window.addEventListener('resize',()=>klineChart&&klineChart.resize());
 }
 
