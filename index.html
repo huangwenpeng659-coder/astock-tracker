@@ -1537,22 +1537,32 @@ function renderBacktest(){
     <div class="notice">⚠️ 回测基于实际信号的前瞻统计，不含未来函数；样本量小于30时胜率波动很大，仅供调参参考</div>`;
 }
 
+function nextDailyRunHint(){
+  const now=new Date();
+  const day=now.getDay();
+  const hm=now.getHours()*60+now.getMinutes();
+  if(day===0||day===6) return '周末不运行每日任务';
+  if(hm<15*60+35) return `今天的每日任务将在 15:35 运行（约 ${15*60+35-hm} 分钟后）`;
+  if(hm<18*60) return '今天的每日任务已跑 15:35 场次，18:00 还会再补一次';
+  return '今天的每日任务已运行完毕';
+}
+
 function renderBanner(){
   if(!lastRun) return '';
   const stale=lastRun.stale;
   const bg=stale?'rgba(239,68,68,.12)':'rgba(34,197,94,.12)';
   const color=stale?'#ef4444':'#22c55e';
   const bd=stale?'rgba(239,68,68,.3)':'rgba(34,197,94,.3)';
-  const candDate=(candidates&&candidates[0]&&candidates[0].trade_date)||lastRun.data_date;
   return `<div class="card" style="border-color:${bd};background:${bg}">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
       <div style="font-size:13px">
-        <b style="color:${color}">数据日期 ${lastRun.data_date||'未知'}</b>
-        ${stale?`<span class="sub" style="margin-left:8px">⚠️ 行情源未更新到 ${lastRun.today}，页面数据可能仍是上一交易日的</span>`
+        <b style="color:${color}">每日选股数据 ${lastRun.data_date||'未知'}</b>
+        ${stale?`<span class="sub" style="margin-left:8px">⚠️ 最近一次运行还没取到 ${lastRun.today} 的收盘数据</span>`
                :`<span class="sub" style="margin-left:8px">已是最新</span>`}
       </div>
       <div class="sub">上次运行 ${lastRun.run_at||'-'} · 候选 ${lastRun.candidates||0} 只 · 抓取 ${lastRun.fetched||0}/${lastRun.pool||0}</div>
     </div>
+    <div class="sub" style="margin-top:6px;font-size:11px">${nextDailyRunHint()}。这条卡片只描述每日选股任务，盘中的实时涨停数据请看「盘中雷达」。</div>
   </div>`;
 }
 
@@ -1560,7 +1570,7 @@ async function render(){
   document.querySelectorAll('#tabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.id===cur));
   document.querySelectorAll('#tabbar div').forEach(t=>t.classList.toggle('active',t.dataset.id===cur));
   const v = document.getElementById('view');
-  const banner=renderBanner();
+  const banner=cur==='limitup-live'?'':renderBanner();
   if(cur==='radar') v.innerHTML = banner+renderRadar();
   else if(cur==='limitup') v.innerHTML = banner+renderLimitupRecap();
   else if(cur==='limitup-live') v.innerHTML = banner+renderLimitupRadar();
