@@ -267,6 +267,297 @@ function fmtFbt(v){
 
 function fmtYi(v){ return (Number(v||0)/100000000).toFixed(2); }
 
+// ============ 自选股盘中实时（浏览器直连东财，不写入数据库） ============
+let liveQuotes={}, liveQuotesAt=0, liveQuoteErr='';
+let liveBarsMap={}, liveBarsAt=0, liveCode=null, liveChart=null, liveBarsBusy=false;
+
+function emSecid(code){
+  const c=String(code).padStart(6,'0');
+  return (c[0]==='6'||c[0]==='9'?'1.':'0.')+c;
+}
+
+function numOr(v,fallback=null){
+  const n=Number(v);
+  return Number.isFinite(n)?n:fallback;
+}
+
+async function fetchWatchQuotes(codes){
+  const out={};
+  for(let i=0;i<codes.length;i+=50){
+    const secids=codes.slice(i,i+50).map(emSecid).join(',');
+    const url='https://push2.eastmoney.com/api/qt/ulist.np/get'
+      +'?ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2'
+      +'&fields=f2,f3,f4,f5,f6,f12,f14,f15,f16,f17,f18&secids='+secids+'&_='+Date.now();
+    const res=await fetch(url,{cache:'no-store'});
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    const json=await res.json();
+    const data=json&&json.data;
+    const diff=data?(Array.isArray(data.diff)?data.diff:Object.values(data.diff||{})):[];
+    diff.forEach(d=>{ if(d&&d.f12&&numOr(d.f2)!==null) out[d.f12]=d; });
+  }
+  return out;
+}
+
+async function fetchLiveBars(code){
+  const url='https://push2his.eastmoney.com/api/qt/stock/kline/get?secid='+emSecid(code)
+    +'&klt=5&fqt=0&lmt=140&end=20500101&fields1=f1,f2,f3,f4,f5,f6'
+    +'&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ut=fa5fd1943c7b386f172d6893dbfba10b&_='+Date.now();
+  const res=await fetch(url,{cache:'no-store'});
+  if(!res.ok) throw new Error('HTTP '+res.status);
+  const json=await res.json();
+  const data=json&&json.data;
+  if(!data||!Array.isArray(data.klines)) throw new Error('K线返回格式异常');
+  return data.klines.map(s=>{
+    const p=s.split(',');
+    return {t:p[0],o:+p[1],c:+p[2],h:+p[3],l:+p[4],v:+p[5],amt:+p[6]};
+  }).filter(b=>Number.isFinite(b.c)&&b.c>0&&b.v>=0);
+}
+
+// 当日 5 分钟做T信号：均价线上穿=买、下穿=卖，放量阳线=买、放量阴线=卖
+async function computeLiveT(code){
+  const all=await fetchLiveBars(code);
+  if(!all.length) throw new Error('无分钟数据');
+  const day=all[all.length-1].t.slice(0,10);
+  const bars=all.filter(b=>b.t.slice(0,10)===day);
+  let ca=0,cv=0;
+  bars.forEach(b=>{ca+=b.amt; cv+=b.v*100; b.vwap=cv>0?ca/cv:b.c;});
+
+  const signals=[];
+  for(let i=0;i<bars.length;i++){
+    const b=bars[i];
+    if(b.t.slice(11,16)>='15:00') continue;   // 收盘集合竞价那根量能异常，不产生信号
+    const prev=i?bars[i-1]:null;
+    const hist=bars.slice(Math.max(0,i-20),i).map(x=>x.v);
+    const avg=hist.length?hist.reduce((s,x)=>s+x,0)/hist.length:0;
+    const ratio=avg>0?b.v/avg:0;
+    let type=null,label='',detail='';
+    if(prev){
+      if(prev.c<=prev.vwap&&b.c>b.vwap){type='buy';label='站上均价';}
+      else if(prev.c>=prev.vwap&&b.c<b.vwap){type='sell';label='跌破均价';}
+    }
+    if(ratio>=2&&hist.length>=5){
+      if(b.c>b.o){
+        if(!type){type='buy';label='放量上涨';}
+        detail=`${ratio.toFixed(1)}x 量`;
+      }else if(b.c<b.o){
+        if(!type){type='sell';label='放量下跌';}
+        detail=`${ratio.toFixed(1)}x 量`;
+      }
+    }
+    if(type) signals.push({i,type,label,detail,time:b.t.slice(11,16),price:b.c});
+  }
+
+  // 收盘集合竞价那根(15:00)量能天然放大数倍，所有统计都排除它
+  const usable=bars.filter(b=>b.t.slice(11,16)<'15:00');
+  const last=usable.length?usable[usable.length-1]:bars[bars.length-1];
+  const recent=signals.filter(s=>usable.length-1-s.i<=3);
+  const buys=recent.filter(s=>s.type==='buy').length;
+  const sells=recent.filter(s=>s.type==='sell').length;
+  let advice='观望',confidence='低';
+  if(buys&&!sells){advice='做T买入';confidence=buys>=2?'高':'中';}
+  else if(sells&&!buys){advice='做T卖出';confidence=sells>=2?'高':'中';}
+  else if(buys&&sells){advice='信号矛盾';confidence='低';}
+
+  const histVol=usable.slice(-21,-1).map(x=>x.v).filter(v=>v>0);
+  const avgVol=histVol.length?histVol.reduce((s,x)=>s+x,0)/histVol.length:0;
+  const lastRatio=avgVol>0?last.v/avgVol:0;
+  const vsVwap=last.vwap?((last.c-last.vwap)/last.vwap*100):0;
+
+  return {code,day,bars,signals,advice,confidence,vsVwap,lastRatio,at:Date.now()};
+}
+
+async function refreshWatchQuotes(){
+  if(!watchlist.length||document.hidden) return;
+  try{
+    liveQuotes=await fetchWatchQuotes(watchlist.map(w=>w.code));
+    liveQuotesAt=Date.now();
+    liveQuoteErr='';
+  }catch(e){
+    liveQuoteErr=e.message||String(e);
+  }
+  if(cur==='watchlist') updateQuoteDom();
+}
+
+async function refreshWatchBars(force){
+  if(!watchlist.length||document.hidden||liveBarsBusy) return;
+  if(!force&&Date.now()-liveBarsAt<55000) return;
+  liveBarsBusy=true;
+  try{
+    const all=watchlist.map(w=>w.code);
+    const codes=(liveCode?[liveCode,...all.filter(c=>c!==liveCode)]:all).slice(0,20);
+    let idx=0;
+    const worker=async()=>{
+      while(idx<codes.length){
+        const code=codes[idx++];
+        try{ liveBarsMap[code]=await computeLiveT(code); }catch(e){}
+      }
+    };
+    await Promise.all([worker(),worker(),worker(),worker()]);
+    liveBarsAt=Date.now();
+  }finally{
+    liveBarsBusy=false;
+  }
+  if(cur==='watchlist') paintLivePanel();
+}
+
+function ensureLiveCode(){
+  if(!watchlist.length){liveCode=null;return;}
+  if(!liveCode||!watchlist.some(w=>w.code===liveCode)) liveCode=watchlist[0].code;
+}
+
+function showLiveFor(code){
+  liveCode=code;
+  ensureLiveCode();
+  paintLivePanel();
+  updateQuoteDom();
+  const el=document.getElementById('live-panel');
+  if(el) el.scrollIntoView({behavior:'smooth',block:'start'});
+  if(!liveBarsMap[code]) refreshWatchBars(true);
+}
+
+function quotePctText(q){
+  const pct=numOr(q&&q.f3);
+  if(pct===null) return '--';
+  return `${pct>0?'+':''}${pct.toFixed(2)}%`;
+}
+
+function quoteClass(q){
+  const pct=numOr(q&&q.f3)||0;
+  return pct>0?'up':pct<0?'down':'';
+}
+
+function liveBadge(code){
+  const t=liveBarsMap[code];
+  if(!t||!t.lastRatio) return '';
+  if(t.lastRatio<2) return '';
+  const pct=numOr((liveQuotes[code]||{}).f3)||0;
+  const dir=pct>=0?'涨':'跌';
+  const color=pct>=0?'var(--up)':'var(--down)';
+  const bg=pct>=0?'rgba(239,68,68,.15)':'rgba(34,197,94,.15)';
+  const bd=pct>=0?'rgba(239,68,68,.3)':'rgba(34,197,94,.3)';
+  return `<span class="badge" style="background:${bg};color:${color};border:1px solid ${bd}">放量${dir} ${t.lastRatio.toFixed(1)}x</span>`;
+}
+
+function renderLiveHead(){
+  const q=liveQuotes[liveCode]||{};
+  const w=watchlist.find(x=>x.code===liveCode);
+  const t=liveBarsMap[liveCode];
+  const price=numOr(q.f2);
+  const cls=quoteClass(q);
+  const adviceHtml=t?`<span class="badge ${t.advice.includes('买入')?'buy':t.advice.includes('卖出')?'risk':'watch'}">做T ${t.advice} · ${t.confidence}</span>`:'';
+  return `<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">
+    <div class="stock-name">${recapText((w&&w.name)||q.f14||liveCode)} <span class="stock-code">${liveCode}</span></div>
+    ${adviceHtml}
+  </div>
+  <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-top:6px">
+    <div class="${cls}" style="font-size:26px;font-weight:700">${price===null?'--':price.toFixed(2)}</div>
+    <div class="${cls}" style="font-size:14px;font-weight:600">${quotePctText(q)}</div>
+    <div class="sub" style="font-size:11px">
+      高 ${numOr(q.f15,'--')} · 低 ${numOr(q.f16,'--')} · 开 ${numOr(q.f17,'--')} ·
+      量 ${numOr(q.f5)===null?'--':(numOr(q.f5)/10000).toFixed(2)+'万手'} ·
+      额 ${numOr(q.f6)===null?'--':fmtYi(q.f6)+'亿'}
+    </div>
+    ${t?`<div class="sub" style="font-size:11px">均价线偏离 ${t.vsVwap>0?'+':''}${t.vsVwap.toFixed(2)}% · 5分钟量比 ${t.lastRatio?t.lastRatio.toFixed(2)+'x':'--'}</div>`:''}
+  </div>
+  ${liveQuoteErr?`<div class="radar-warning" style="margin-top:6px">实时行情获取失败：${recapText(liveQuoteErr)}</div>`:''}`;
+}
+
+function renderLivePanel(){
+  if(!watchlist.length) return '';
+  ensureLiveCode();
+  const t=liveBarsMap[liveCode];
+  const sigRows=t&&t.signals.length?t.signals.slice(-8).reverse().map(s=>{
+    const color=s.type==='buy'?'var(--up)':'var(--down)';
+    return `<div style="display:flex;gap:8px;font-size:12px;margin-top:4px">
+      <span class="sub">${s.time}</span>
+      <span style="color:${color};font-weight:600">${s.type==='buy'?'买':'卖'} · ${recapText(s.label)}</span>
+      <span class="sub">${recapText(s.detail)}</span>
+    </div>`;
+  }).join(''):'<div class="sub" style="font-size:12px;margin-top:4px">本时段暂无买卖信号</div>';
+  return `<div class="card" style="border-color:rgba(59,130,246,.45)">
+    <div class="card-title">
+      <div class="t"><span class="dot" style="background:var(--brand);box-shadow:0 0 8px var(--brand)"></span>盘中实时 · ${recapText(t?t.day:'今日')}</div>
+      <button onclick="refreshWatchQuotes();refreshWatchBars(true)" style="background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 9px">刷新</button>
+    </div>
+    <div id="live-head">${renderLiveHead()}</div>
+    <div id="live-chart" style="height:280px;margin-top:8px"></div>
+    <div style="margin-top:6px">${sigRows}</div>
+    <div class="notice" style="padding-top:6px">浏览器直连东财 5 分钟K线，行情每 10 秒、K线每 55 秒刷新，不写入数据库。信号仅为盘中参考，不是买入指令。</div>
+  </div>`;
+}
+
+function paintLivePanel(){
+  const panel=document.getElementById('live-panel');
+  if(panel){ panel.innerHTML=renderLivePanel(); initLiveChart(); }
+  const vol=document.getElementById('live-vol');
+  if(vol) vol.innerHTML=renderLiveVolCard();
+}
+
+function updateQuoteDom(){
+  watchlist.forEach(w=>{
+    const el=document.getElementById('q-'+w.code);
+    if(el){
+      const q=liveQuotes[w.code];
+      const price=numOr(q&&q.f2);
+      el.innerHTML=price===null?'':`<span class="${quoteClass(q)}" style="font-weight:600">${price.toFixed(2)}</span> <span class="${quoteClass(q)}" style="font-size:11px">${quotePctText(q)}</span> ${liveBadge(w.code)}`;
+    }
+  });
+  const head=document.getElementById('live-head');
+  if(head) head.innerHTML=renderLiveHead();
+}
+
+function initLiveChart(){
+  const el=document.getElementById('live-chart');
+  if(!el||!window.echarts) return;
+  if(liveChart){liveChart.dispose();liveChart=null;}
+  const t=liveBarsMap[liveCode];
+  if(!t||!t.bars.length) return;
+  liveChart=echarts.init(el);
+  const times=t.bars.map(b=>b.t.slice(11,16));
+  const closes=t.bars.map(b=>b.c);
+  const vwaps=t.bars.map(b=>+b.vwap.toFixed(2));
+  const vols=t.bars.map(b=>({value:b.v,itemStyle:{color:b.c>=b.o?'rgba(239,68,68,.55)':'rgba(34,197,94,.55)'}}));
+  const marks=t.signals.map(s=>({
+    coord:[s.i,s.price],
+    value:s.type==='buy'?'B':'S',
+    itemStyle:{color:s.type==='buy'?'#ef4444':'#22c55e'},
+    symbol:'pin',symbolSize:30,
+    label:{formatter:s.type==='buy'?'买':'卖',color:'#fff',fontSize:9,offset:[0,-2]},
+  }));
+  liveChart.setOption({
+    backgroundColor:'transparent',
+    animation:false,
+    grid:[{left:52,right:12,top:20,height:'56%'},{left:52,right:12,top:'78%',height:'14%'}],
+    axisPointer:{link:[{xAxisIndex:'all'}]},
+    tooltip:{
+      trigger:'axis',
+      axisPointer:{type:'cross',crossStyle:{color:'#7c8db5'},lineStyle:{color:'#7c8db5',type:'dashed'}},
+      backgroundColor:'#131a29',borderColor:'#1e2a42',textStyle:{color:'#e5edff',fontSize:11},
+      formatter:function(params){
+        const i=params[0]&&params[0].dataIndex;
+        const b=t.bars[i];
+        if(!b) return '';
+        const pct=b.vwap?((b.c-b.vwap)/b.vwap*100):0;
+        return `<b>${times[i]}</b><br>开 ${b.o.toFixed(2)} 收 ${b.c.toFixed(2)}<br>高 ${b.h.toFixed(2)} 低 ${b.l.toFixed(2)}<br>均价 ${b.vwap.toFixed(2)}（偏离 ${pct>0?'+':''}${pct.toFixed(2)}%）<br>量 ${(b.v/10000).toFixed(2)} 万手`;
+      }
+    },
+    xAxis:[
+      {type:'category',data:times,gridIndex:0,axisLine:{lineStyle:{color:'#1e2a42'}},axisLabel:{show:false}},
+      {type:'category',data:times,gridIndex:1,axisLine:{lineStyle:{color:'#1e2a42'}},axisLabel:{color:'#7c8db5',fontSize:9,interval:Math.floor(times.length/6)}}
+    ],
+    yAxis:[
+      {scale:true,gridIndex:0,axisLine:{lineStyle:{color:'#1e2a42'}},axisLabel:{color:'#7c8db5',fontSize:10},splitLine:{lineStyle:{color:'#131a29'}}},
+      {gridIndex:1,axisLine:{show:false},axisLabel:{show:false},splitLine:{show:false}}
+    ],
+    series:[
+      {name:'价格',type:'line',data:closes,symbol:'none',lineStyle:{width:1.6,color:'#60a5fa'},
+       areaStyle:{color:'rgba(96,165,250,.12)'},markPoint:{data:marks,symbolSize:30}},
+      {name:'均价线',type:'line',data:vwaps,symbol:'none',lineStyle:{width:1,type:'dashed',color:'#f59e0b'}},
+      {name:'成交量',type:'bar',data:vols,xAxisIndex:1,yAxisIndex:1}
+    ]
+  });
+}
+
 function renderLiveZtCard(){
   const pool=(livePool&&Array.isArray(livePool.pool))?livePool.pool:[];
   const at=livePoolAt?new Date(livePoolAt):null;
@@ -1226,6 +1517,26 @@ function gradeColor(g){
   return 'var(--down)';
 }
 
+function renderLiveVolCard(){
+  if(!watchlist.length) return '';
+  const hits=watchlist.map(w=>{
+    const t=liveBarsMap[w.code];
+    if(!t||!(t.lastRatio>=2)) return null;
+    const q=liveQuotes[w.code]||{};
+    const pct=numOr(q.f3)||0;
+    const color=pct>=0?'var(--up)':'var(--down)';
+    return `<div class="row"><div><div class="stock-name">${recapText(w.name||q.f14||w.code)}(${w.code})</div>
+      <div class="stock-code">最后一根5分钟K线放量 · 现价 ${numOr(q.f2)===null?'--':Number(q.f2).toFixed(2)}</div></div>
+      <div style="color:${color};font-weight:600">${pct>0?'+':''}${pct.toFixed(2)}% · ${t.lastRatio.toFixed(1)}x</div></div>`;
+  }).filter(Boolean);
+  const at=liveBarsAt?new Date(liveBarsAt).toLocaleTimeString('zh-CN',{hour12:false}):'--';
+  return `<div class="card">
+    <div class="card-title"><div class="t"><span class="dot" style="background:var(--purple);box-shadow:0 0 8px var(--purple)"></span>盘中放量（实时）</div><span class="sub">${at}</span></div>
+    <div class="sub" style="font-size:12px">最后一根 5 分钟 K 线成交量 ≥ 前 20 根均量 2 倍 · 共 ${hits.length} 只</div>
+    ${hits.length?hits.join(''):'<div class="sub" style="font-size:12px;padding:8px 0">当前自选股没有放量</div>'}
+  </div>`;
+}
+
 function volCheckHtml(){
   if(!volCheck) return '';
   const ts=volCheck.run_at||'';
@@ -1240,7 +1551,7 @@ function volCheckHtml(){
     `<div class="row"><div><div class="stock-name">${s.name}(${s.code})</div><div class="stock-code">${s.type}</div></div><div class="up" style="font-weight:600">${s.ratio}倍</div></div>`
   ).join('');
   return `<div class="card">
-    <div class="card-title"><div class="t"><span class="dot" style="background:var(--purple);box-shadow:0 0 8px var(--purple)"></span>盘中放量监控</div><span class="sub">${ts||'--'}</span></div>
+    <div class="card-title"><div class="t"><span class="dot" style="background:var(--purple);box-shadow:0 0 8px var(--purple)"></span>工作流放量记录（每30分钟）</div><span class="sub">${ts||'--'}</span></div>
     <div class="sub" style="font-size:12px">${msg}${isToday?'':' · ⚠️ 今天还没有检测记录'}</div>
     ${hits}
   </div>`;
@@ -1281,13 +1592,14 @@ function renderWatchlist(){
       <div style="display:flex;justify-content:space-between;align-items:center">
         <div>
           <div class="stock-name">${w.name||w.code} ${tBadge}</div>
-          <div class="stock-code">${w.code}</div>
+          <div class="stock-code">${w.code} <span id="q-${w.code}"></span></div>
         </div>
         <div style="display:flex;align-items:center;gap:10px">
           <div style="text-align:center">
             <div style="font-size:22px;font-weight:700;color:${s?gradeColor(s.grade):'var(--sub)'}">${score}</div>
             <div style="font-size:10px;color:${s?gradeColor(s.grade):'var(--sub)'}">${grade}</div>
           </div>
+          <button onclick="event.stopPropagation();showLiveFor('${w.code}')" style="background:none;border:1px solid var(--border);color:var(--brand);border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer">盘中</button>
           <button onclick="event.stopPropagation();removeWatchStock('${w.code}')" style="background:none;border:1px solid var(--border);color:var(--sub);border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer">删除</button>
         </div>
       </div>
@@ -1307,9 +1619,11 @@ function renderWatchlist(){
         <button id="wl-add" onclick="addWatchStock()" style="background:linear-gradient(135deg,#1e3a8a,#2563eb);color:#fff;border:none;border-radius:10px;padding:10px 20px;font-size:14px;font-weight:600;cursor:pointer">添加</button>
       </div>
     </div>
+    <div id="live-panel">${renderLivePanel()}</div>
+    <div id="live-vol">${renderLiveVolCard()}</div>
     ${volCheckHtml()}
     ${items}
-    <div class="notice">评分每天自动更新 · 点击K线页面查看详细分析</div>`;
+    <div class="notice">实时行情由浏览器直连东财，10 秒刷新，不写入数据库 · 评分每天自动更新 · 点击「盘中」看当日 5 分钟 K 线和做T信号</div>`;
 }
 
 function selectStock(code){
@@ -1537,6 +1851,14 @@ function renderBacktest(){
     <div class="notice">⚠️ 回测基于实际信号的前瞻统计，不含未来函数；样本量小于30时胜率波动很大，仅供调参参考</div>`;
 }
 
+function inTradingNow(){
+  const d=new Date();
+  const day=d.getDay();
+  if(day===0||day===6) return false;
+  const hm=d.getHours()*60+d.getMinutes();
+  return (hm>=9*60+15&&hm<=11*60+35)||(hm>=12*60+55&&hm<=15*60+35);
+}
+
 function nextDailyRunHint(){
   const now=new Date();
   const day=now.getDay();
@@ -1581,6 +1903,7 @@ async function render(){
   else if(cur==='review') v.innerHTML = banner+renderReview();
   else if(cur==='backtest') v.innerHTML = banner+renderBacktest();
   else if(cur==='settings') v.innerHTML = banner+renderSettings();
+  if(cur==='watchlist'){ updateQuoteDom(); initLiveChart(); }
   window.scrollTo(0,0);
 }
 function go(id){
@@ -1588,7 +1911,11 @@ function go(id){
   render();
   if(id==='limitup-live'){ refreshLivePool(); refreshLimitupRadar(); }
   // 切回自选股时重新拉一次，避免看到打开页面时的旧快照
-  if(id==='watchlist') Promise.all([loadWatchlist(),loadVolCheck()]).then(render);
+  if(id==='watchlist') Promise.all([loadWatchlist(),loadVolCheck()]).then(()=>{
+    render();
+    refreshWatchQuotes();
+    refreshWatchBars(true);
+  });
 }
 
 let deferredPrompt = null;
@@ -1685,8 +2012,16 @@ async function init(){
   setInterval(()=>{
     if(cur==='limitup-live') refreshLimitupRadar();
   },180000);
+  setInterval(()=>{
+    if(cur==='watchlist'&&inTradingNow()) refreshWatchQuotes();
+  },10000);
+  setInterval(()=>{
+    if(cur==='watchlist'&&inTradingNow()) refreshWatchBars();
+  },55000);
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&cur==='limitup-live') refreshLivePool();
+    if(document.hidden) return;
+    if(cur==='limitup-live') refreshLivePool();
+    if(cur==='watchlist'){ refreshWatchQuotes(); refreshWatchBars(); }
   });
   window.addEventListener('resize',()=>klineChart&&klineChart.resize());
 }
