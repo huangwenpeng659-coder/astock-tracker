@@ -3,6 +3,7 @@ import os
 import json
 import math
 import re
+import time
 from datetime import datetime
 
 import akshare as ak
@@ -64,10 +65,22 @@ def kv_set(key, value):
 
 
 def get_market_snapshot():
-    """单次批量获取沪深京 A 股实时行情快照。"""
-    df = ak.stock_zh_a_spot_em()
+    """单次批量获取沪深京 A 股实时行情快照。
+    东财接口在 GitHub runner 上会间歇性断连，必须重试，否则整轮检测直接崩掉。"""
+    last = None
+    df = None
+    for attempt in range(3):
+        try:
+            df = ak.stock_zh_a_spot_em()
+            if df is not None and not df.empty:
+                break
+            last = RuntimeError('全市场行情快照为空')
+        except Exception as exc:
+            last = exc
+            print(f'全市场快照第 {attempt + 1} 次失败: {exc}')
+        time.sleep(3 * (attempt + 1))
     if df is None or df.empty:
-        raise RuntimeError('全市场行情快照为空')
+        raise RuntimeError(f'全市场行情快照获取失败: {last}')
     required = ['代码', '名称', '最新价', '成交量']
     missing = [column for column in required if column not in df.columns]
     if missing:

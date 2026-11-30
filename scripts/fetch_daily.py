@@ -29,6 +29,16 @@ except Exception:
 def now_cn():
     return datetime.now(CN_TZ)
 
+def trading_day_cn(now=None):
+    """最近一个应有收盘数据的交易日：15:05 前算前一工作日，周末回退到周五。
+    不含节假日日历，法定假日当天会误判为滞后，属可接受误差。"""
+    d = (now or now_cn()).replace(tzinfo=None)
+    if d.hour * 60 + d.minute < 15 * 60 + 5:
+        d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
 supabase = create_client(
     os.environ["SUPABASE_URL"],
     os.environ["SUPABASE_SERVICE_KEY"]
@@ -1555,7 +1565,7 @@ def run_t_analysis_batch(stocks, trade_date, max_workers=6, label="股票"):
         return
     print(f"\n===== 做T分析 {len(stocks)} 只{label} =====")
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        list(ex.map(lambda s: run_t_analysis(s['code'], s['name'], trade_date), stocks))
+        list(ex.map(lambda s: run_t_analysis(s['code'], s['name'], s.get('trade_date') or trade_date), stocks))
 
 
 def main():
@@ -1587,11 +1597,12 @@ def main():
             if df is None or len(df) < 20:
                 print(f"  {name}({code}) 数据不足，跳过")
                 continue
+            data_date = str(df.iloc[-1]['trade_date'])[:10]
             result, _ = analyze_stock(df)
             if result:
-                save_analysis(code, name, today, result)
+                save_analysis(code, name, data_date, result)
                 print(f"  {name}({code}): {result['score']}分 [{result['grade']}]")
-            t_targets.append({'code': code, 'name': name})
+            t_targets.append({'code': code, 'name': name, 'trade_date': data_date})
         print(f"  自选股评分耗时 {elapsed()}")
         run_t_analysis_batch(t_targets, today, label="自选股")
         print(f"  自选股做T分析耗时 {elapsed()}")
@@ -1620,6 +1631,7 @@ def main():
                 score, details = calc_scores(df, pattern)
                 if score > params['min_score']:
                     out['candidate'] = {'code': code, 'name': name, 'score': score,
+                                        'trade_date': out['data_date'],
                                         'last_price': pattern['last_price'],
                                         'launch_point': pattern['launch_point'],
                                         'details': details}
@@ -1651,14 +1663,14 @@ def main():
             cand = res.get('candidate')
             if cand:
                 candidates.append(cand)
-                save_candidate(cand['code'], cand['name'], today, cand['score'],
+                save_candidate(cand['code'], cand['name'], cand.get('trade_date', today), cand['score'],
                                cand['last_price'], cand['launch_point'], cand['details'])
                 print(f"发现候选: {cand['name']}({cand['code']}) 分数:{cand['score']:.1f}")
             if res.get('limit_up'):
-                save_signal(res['code'], res['name'], today, '涨停', res['limit_up'])
+                save_signal(res['code'], res['name'], res['data_date'], '涨停', res['limit_up'])
                 print(f"  涨停: {res['name']}({res['code']}) {res['limit_up']['pct']:.1f}%")
             if res.get('steady_rise'):
-                save_signal(res['code'], res['name'], today, '放量上涨', res['steady_rise'])
+                save_signal(res['code'], res['name'], res['data_date'], '放量上涨', res['steady_rise'])
                 print(f"  放量上涨: {res['name']}({res['code']}) 3日{res['steady_rise']['total_pct']:.1f}%")
             for h in res.get('dip') or []:
                 dip_hits.append({**h, 'code': res['code'], 'name': res['name']})
@@ -1676,13 +1688,13 @@ def main():
                 cand = res.get('candidate')
                 if cand:
                     candidates.append(cand)
-                    save_candidate(cand['code'], cand['name'], today, cand['score'],
+                    save_candidate(cand['code'], cand['name'], cand.get('trade_date', today), cand['score'],
                                    cand['last_price'], cand['launch_point'], cand['details'])
                     print(f"发现候选: {cand['name']}({cand['code']}) 分数:{cand['score']:.1f}")
                 if res.get('limit_up'):
-                    save_signal(res['code'], res['name'], today, '涨停', res['limit_up'])
+                    save_signal(res['code'], res['name'], res['data_date'], '涨停', res['limit_up'])
                 if res.get('steady_rise'):
-                    save_signal(res['code'], res['name'], today, '放量上涨', res['steady_rise'])
+                    save_signal(res['code'], res['name'], res['data_date'], '放量上涨', res['steady_rise'])
                 for h in res.get('dip') or []:
                     dip_hits.append({**h, 'code': res['code'], 'name': res['name']})
             time.sleep(0.2)
@@ -1728,7 +1740,7 @@ def main():
         c = kv_get(f'concepts:{it["code"]}')
         if c and c.get('concepts'):
             it['concepts'] = c['concepts'][:4]
-    save_dip_opportunities(top_dip, today)
+    save_dip_opportunities(top_dip, latest_data_date or today)
     if top_dip:
         print(f"低吸形态命中 {len(dip_hits)} 只，保存前 {len(top_dip)} 只")
     else:
@@ -1736,7 +1748,7 @@ def main():
 
     candidates.sort(key=lambda x: x['score'], reverse=True)
     for rank, c in enumerate(candidates[:20], 1):
-        supabase.table('candidates').update({'rank': rank}).eq('code', c['code']).eq('trade_date', today).execute()
+        supabase.table('candidates').update({'rank': rank}).eq('code', c['code']).eq('trade_date', c.get('trade_date', today)).execute()
 
     # --- 候选股做T分析（限制前10只加快速度）---
     run_t_analysis_batch(candidates[:10], today, label="候选股")
@@ -1756,13 +1768,13 @@ def main():
 
     # --- 数据时效性检查 + 运行状态上报 ---
     data_date = latest_data_date or '未知'
-    stale = data_date not in ('未知', today)
+    expect_date = trading_day_cn(now)
+    stale = data_date not in ('未知', '') and data_date < expect_date
     if stale:
-        print(f"\n⚠️ 警告：行情数据最新日期为 {data_date}，不是今天({today})")
-        print("   可能是收盘后行情尚未发布（建议15:30后再跑）或今天不是交易日")
-        print("   本次写入都会被打上今天的日期，但K线内容仍是旧的，请谨慎参考")
+        print(f"\n⚠️ 警告：行情数据最新日期为 {data_date}，落后于最近交易日 {expect_date}")
+        print("   行情源可能尚未发布收盘数据，稍后重跑即可")
     else:
-        print(f"\n✅ 数据日期 {data_date}，已是最新")
+        print(f"\n✅ 数据日期 {data_date}，与最近交易日 {expect_date} 一致")
 
     try:
         supabase.table('config').upsert({
@@ -1770,7 +1782,7 @@ def main():
             'value': json.dumps({
                 'run_at': now.strftime('%Y-%m-%d %H:%M:%S'),
                 'data_date': data_date,
-                'today': today,
+                'today': expect_date,
                 'stale': stale,
                 'candidates': len(candidates),
                 'dip': len(dip_hits),

@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
@@ -71,6 +72,19 @@ def _decode_json(value, fallback):
         except json.JSONDecodeError as exc:
             raise ValueError(f"Supabase JSON 配置格式无效: {exc}") from exc
     return value if value is not None else fallback
+
+
+def _retry(fn, *args, attempts=3, **kwargs):
+    """东财接口在 GitHub runner 上会间歇性断连，单次失败不代表当天没数据"""
+    last = None
+    for attempt in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            last = exc
+            print(f"{getattr(fn, '__name__', '接口')} 第 {attempt + 1} 次失败: {exc}")
+            time.sleep(1.5 * (attempt + 1))
+    raise last
 
 
 def _is_market_session(now):
@@ -584,7 +598,7 @@ def _save_paused_status(client, status, message, trade_date, now):
 def run_radar(client, now=None):
     now = now or datetime.now(CN_TZ)
     today = now.date()
-    calendar = ak.tool_trade_date_hist_sina()
+    calendar = _retry(ak.tool_trade_date_hist_sina, attempts=2)
     trading_dates = _trade_dates(calendar)
     previous_dates = [trade_day for trade_day in trading_dates if trade_day < today]
     previous_trade_date = max(previous_dates) if previous_dates else None
@@ -609,9 +623,13 @@ def run_radar(client, now=None):
         raise ValueError("交易日历中没有可用的前一交易日")
 
     trade_date = today.strftime("%Y%m%d")
-    pool_frame = ak.stock_zt_pool_em(date=trade_date)
+    pool_frame = _retry(ak.stock_zt_pool_em, date=trade_date)
     pool = _normalize_pool(pool_frame)
-    broken_frame = ak.stock_zt_pool_zbgc_em(date=trade_date)
+    try:
+        broken_frame = _retry(ak.stock_zt_pool_zbgc_em, date=trade_date, attempts=2)
+    except Exception as exc:
+        print(f"炸板池获取失败（不影响封板统计）: {exc}")
+        broken_frame = None
     broken_codes = _broken_codes(broken_frame)
     state = _load_state(client, today)
     active_events, new_events, new_codes, concept_errors = _update_events(
@@ -627,7 +645,13 @@ def run_radar(client, now=None):
     ]
     themes = []
     if pool:
-        theme_stats = _fetch_theme_stats()
+        try:
+            theme_stats = _retry(_fetch_theme_stats, attempts=2)
+        except Exception as exc:
+            # 板块行情只影响热度排序，拿不到就按涨停数排，不该让整轮雷达失败
+            print(f"概念板块行情获取失败: {exc}")
+            errors.append({"stage": "themes", "error": str(exc)})
+            theme_stats = {}
         themes = _select_active_themes(active_events, theme_stats)
 
     members_by_theme = {}
