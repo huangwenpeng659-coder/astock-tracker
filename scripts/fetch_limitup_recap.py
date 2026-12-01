@@ -80,7 +80,12 @@ def resolve_trade_date(today=None, override=None):
             return datetime.strptime(override, "%Y%m%d").strftime("%Y%m%d")
         except ValueError as exc:
             raise ValueError("RECAP_DATE 必须使用 YYYYMMDD 格式") from exc
-    today = today or datetime.now(CN_TZ).date()
+    now = datetime.now(CN_TZ)
+    today = today or now.date()
+    # 15:05 前当天的收盘数据还没出，东财会把上一交易日的涨停池当成当天的返回，
+    # 直接用当天日期会把昨天的数据标成今天，所以先回退到上一交易日
+    if now.hour * 60 + now.minute < 15 * 60 + 5:
+        today -= timedelta(days=1)
     return latest_trade_date(ak.tool_trade_date_hist_sina(), today)
 
 

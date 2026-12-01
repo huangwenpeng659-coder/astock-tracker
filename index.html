@@ -611,9 +611,17 @@ function todayStr(){
   return new Date().toLocaleDateString('sv-SE');
 }
 
+// 最近一个已经收盘的交易日：15:05 前算前一工作日，周末回退到周五（不含节假日日历）
+function latestTradeDay(){
+  const d=new Date();
+  if(d.getHours()*60+d.getMinutes()<15*60+5) d.setDate(d.getDate()-1);
+  while(d.getDay()===0||d.getDay()===6) d.setDate(d.getDate()-1);
+  return d.toLocaleDateString('sv-SE');
+}
+
 function signalDateLabel(d){
   if(!d) return '';
-  return d===todayStr()?`${d} · 今日`:`${d} · 非当日`;
+  return d===latestTradeDay()?`${d} · 最新交易日`:`${d} · 较早`;
 }
 
 async function loadKline(code){
@@ -631,13 +639,13 @@ function renderRadar(){
   let luHtml='';
   if(dailySignals.limitUp.length){
     const luDate=signalDateLabel(dailySignals.dates.limitUp);
-    const stale=dailySignals.dates.limitUp!==todayStr();
+    const stale=dailySignals.dates.limitUp!==latestTradeDay();
     const luItems=dailySignals.limitUp.map(s=>{
       const d=s.details||{};
       return `<div class="row"><div><div class="stock-name">${s.name||s.code}(${s.code})</div></div><div class="up" style="font-weight:600">${fmt(s.price)} +${fmt(d.pct||0)}%</div></div>`;
     }).join('');
     luHtml=`<div class="card" style="border-color:rgba(239,68,68,.4)">
-      <div class="card-title"><div class="t"><span class="dot" style="background:var(--up);box-shadow:0 0 8px var(--up)"></span>涨停板${stale?'（最近信号日）':''}</div><span class="badge buy">${dailySignals.limitUp.length}只 · ${luDate}</span></div>${luItems}${stale?`<div class="sub" style="font-size:11px;margin-top:8px">今天沪深300 内暂无涨停，以上为最近一个有涨停的交易日</div>`:''}</div>`;
+      <div class="card-title"><div class="t"><span class="dot" style="background:var(--up);box-shadow:0 0 8px var(--up)"></span>涨停板${stale?'（最近信号日）':''}</div><span class="badge buy">${dailySignals.limitUp.length}只 · ${luDate}</span></div>${luItems}${stale?`<div class="sub" style="font-size:11px;margin-top:8px">最近一个交易日没有涨停信号（沪深300 池内），以上是更早的信号日；全市场实时涨停请看「盘中雷达」</div>`:''}</div>`;
   }
   // 放量上涨区
   let srHtml='';
