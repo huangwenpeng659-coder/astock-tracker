@@ -257,7 +257,7 @@ async function refreshLivePool(){
   }finally{
     livePoolBusy=false;
   }
-  if(cur==='limitup-live') await render();
+  if(cur==='limitup-live'||cur==='limitup') await render();
 }
 
 function fmtFbt(v){
@@ -1223,13 +1223,60 @@ function recapNumber(value,digits=2){
   return Number.isFinite(n)?n.toFixed(digits):'--';
 }
 
+function renderLiveRecap(){
+  const pool=(livePool&&Array.isArray(livePool.pool))?livePool.pool:[];
+  const qdate=livePool&&livePool.qdate?String(livePool.qdate):'';
+  const dayText=qdate?`${qdate.slice(0,4)}-${qdate.slice(4,6)}-${qdate.slice(6,8)}`:'--';
+  const at=livePoolAt?new Date(livePoolAt).toLocaleTimeString('zh-CN',{hour12:false}):'--';
+  const total=pool.length;
+  const firstBoard=pool.filter(x=>(Number(x.lbc)||1)<=1).length;
+  const nonFirst=total-firstBoard;
+  const maxStreak=total?pool.reduce((m,x)=>Math.max(m,Number(x.lbc)||1),0):0;
+  const fundSum=pool.reduce((s,x)=>s+(Number(x.fund)||0),0);
+
+  const ladder={};
+  pool.forEach(x=>{const k=Number(x.lbc)||1; ladder[k]=(ladder[k]||0)+1;});
+  const ladderChips=Object.keys(ladder).map(Number).sort((a,b)=>b-a).map(k=>
+    `<span class="badge ${k>=2?'buy':'watch'}">${k===1?'首板':k+'连板'} ${ladder[k]}</span>`).join(' ');
+
+  const industry={};
+  pool.forEach(x=>{const n=(x.hybk||'未分类').trim()||'未分类'; industry[n]=(industry[n]||0)+1;});
+  const indRows=Object.entries(industry).sort((a,b)=>b[1]-a[1]).slice(0,8).map(([n,c])=>{
+    const pct=total?Math.round(c/total*100):0;
+    return `<div class="row">
+      <div><div class="stock-name">${recapText(n)}</div></div>
+      <div style="text-align:right"><div class="up" style="font-weight:600">${c} 只</div><div class="sub" style="font-size:10px">${pct}%</div></div>
+    </div>`;
+  }).join('');
+
+  const kpis=[
+    ['收盘封板',`${total} 只`],
+    ['非首板',`${nonFirst} 只`],
+    ['最高连板',maxStreak?`${maxStreak} 板`:'--'],
+    ['封板资金',`${fmtYi(fundSum)} 亿`],
+  ].map(([label,value])=>`<div class="limitup-kpi"><div class="value">${value}</div><div class="label">${label}</div></div>`).join('');
+
+  return `<div class="card" style="border-color:rgba(239,68,68,.45)">
+    <div class="card-title">
+      <div class="t"><span class="dot" style="background:var(--up);box-shadow:0 0 8px var(--up)"></span>实时复盘 · ${dayText} ${qdate?`<span class="badge buy">LIVE</span>`:''}</div>
+      <button onclick="refreshLivePool()" style="background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 9px">刷新</button>
+    </div>
+    <div class="limitup-summary-grid">${kpis}</div>
+    <div style="margin-top:8px">${ladderChips||'<span class="sub">暂无涨停数据</span>'}</div>
+    ${indRows?`<div style="margin-top:10px">${indRows}</div>`:''}
+    ${livePoolError?`<div class="radar-warning">实时涨停池获取失败：${recapText(livePoolError)}${total?'（保留上次成功数据）':''}</div>`:''}
+    <div class="notice" style="padding-bottom:0">浏览器直连东财涨停池，更新于 ${at}，停留页面时每 30 秒刷新。下面的工作流复盘提供概念标签，可能延迟。</div>
+  </div>`;
+}
+
 function renderLimitupRecap(){
+  const liveCard=renderLiveRecap();
   const recap=limitupRecap;
   const groups=recap&&Array.isArray(recap.groups)?recap.groups:[];
   if(!recap||!groups.length){
-    return `<div class="card">
-      <div class="card-title"><div class="t"><span class="dot"></span>每日涨停复盘</div></div>
-      <div class="loading">暂无涨停复盘数据<br><span class="sub">收盘后由日更工作流自动生成</span></div>
+    return liveCard+`<div class="card">
+      <div class="card-title"><div class="t"><span class="dot"></span>工作流复盘 · 概念标签</div></div>
+      <div class="loading">暂无工作流复盘数据<br><span class="sub">每天 15:30 由工作流生成，GitHub 调度可能延迟</span></div>
     </div>`;
   }
 
@@ -1277,11 +1324,17 @@ function renderLimitupRecap(){
     </details>`;
   }).join('');
 
-  return `<div class="card">
+  const liveQ=(livePool&&livePool.qdate)?String(livePool.qdate):'';
+  const liveDay=liveQ?`${liveQ.slice(0,4)}-${liveQ.slice(4,6)}-${liveQ.slice(6,8)}`:'';
+  const recapDay=String(recap.trade_date||'').slice(0,10);
+  const mismatch=liveDay&&recapDay&&recapDay!==liveDay;
+
+  return liveCard+`<div class="card">
     <div class="card-title">
-      <div class="t"><span class="dot" style="background:var(--up);box-shadow:0 0 8px var(--up)"></span>${recapText(recap.trade_date)} 涨停复盘 · 行业分布</div>
+      <div class="t"><span class="dot" style="background:var(--up);box-shadow:0 0 8px var(--up)"></span>${recapText(recap.trade_date)} 工作流复盘 · 行业分布</div>
       <span class="sub">更新 ${recapText(recap.updated_at||'--')}</span>
     </div>
+    ${mismatch?`<div class="radar-warning">这份工作流复盘是 ${recapDay} 的数据，与实时涨停池 ${liveDay} 不一致；下一次 15:30 运行后会更新，实时数据以上方卡片为准。</div>`:''}
     <div class="limitup-summary-grid">${kpis}</div>
     <div class="notice" style="padding-bottom:0">${recapText(recap.reason_note||'按行情源所属行业分组；行业标签不等于已核实的涨停原因。')}</div>
     ${recap.schema_version>=2?'':`<div class="notice" style="padding-top:4px">当前数据是旧版复盘；运行“全市场涨停复盘”工作流后显示概念标签。</div>`}
@@ -1918,6 +1971,7 @@ function go(id){
   cur=id;
   render();
   if(id==='limitup-live'){ refreshLivePool(); refreshLimitupRadar(); }
+  if(id==='limitup'){ refreshLivePool(); }
   // 切回自选股时重新拉一次，避免看到打开页面时的旧快照
   if(id==='watchlist') Promise.all([loadWatchlist(),loadVolCheck()]).then(()=>{
     render();
@@ -2015,7 +2069,7 @@ async function init(){
   if(candidates.length) selectedStock = candidates[0];
   render();
   setInterval(()=>{
-    if(cur==='limitup-live') refreshLivePool();
+    if(cur==='limitup-live'||cur==='limitup') refreshLivePool();
   },30000);
   setInterval(()=>{
     if(cur==='limitup-live') refreshLimitupRadar();
@@ -2028,7 +2082,7 @@ async function init(){
   },55000);
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden) return;
-    if(cur==='limitup-live') refreshLivePool();
+    if(cur==='limitup-live'||cur==='limitup') refreshLivePool();
     if(cur==='watchlist'){ refreshWatchQuotes(); refreshWatchBars(); }
   });
   window.addEventListener('resize',()=>klineChart&&klineChart.resize());
