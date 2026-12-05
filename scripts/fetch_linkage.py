@@ -171,11 +171,15 @@ def run(supabase, trade_date=None, dry_run=False):
     stock_concepts = lf.fetch_stock_concepts_batch(limitup_codes)
     concept_hits = Counter()
     for boards in stock_concepts.values():
-        for b in set(boards):
+        for b in {b[0] for b in boards}:
             concept_hits[b] += 1
 
     boards = lf.fetch_concept_boards()
     print(f"  概念板块 {len(boards)} 个")
+    if not boards:
+        # 板块列表接口被掐断时，用涨停股的个股概念反推板块代码与名称
+        boards = lf.fetch_concept_names_by_codes(stock_concepts)
+        print(f"  板块列表不可用，改用个股概念反推，拿到 {len(boards)} 个板块")
 
     # 候选概念：有涨停聚集 或 板块涨幅居前
     board_list = fetch_board_quotes()
@@ -203,6 +207,11 @@ def run(supabase, trade_date=None, dry_run=False):
         members_by_board[code] = members
         board_amounts[code] = lf.fetch_board_daily(code, limit=8)
     print(f"  成分股抓取完成，{len(members_by_board)} 个概念")
+
+    if not members_by_board:
+        # 板块成分股接口被掐断时，用涨停股的个股概念反推每个概念的强势股集合
+        members_by_board = derive_members_from_concepts(stock_concepts, pool, boards)
+        print(f"  成分股接口不可用，改用个股概念反推，{len(members_by_board)} 个概念有涨停成员")
 
     stats = build_concept_stats(boards, boards, members_by_board, board_amounts, pool, broken)
     print(f"  有效概念 {len(stats)} 个")
@@ -259,25 +268,37 @@ def run(supabase, trade_date=None, dry_run=False):
             members_by_concept[concept] = [m["code"] for m in members
                                             if m["code"] in set(ml["strong"])]
         tiers = lk.build_tiers(ml, stats, events_by_code, members_by_concept)
-        roles_out = []
-        tier_assign = {}
-        for tier in tiers:
-            members = members_by_board.get(stats[tier["concept"]]["board_code"]) or []
-            tier_stocks = []
+
+        # 个股归属去重（设计方案 6.3）：一只票常属于多个概念，
+        # 按 (涨停占比高, 成分股少) 的优先级，只归到最合适的那个梯队
+        priority = sorted(
+            ml["concepts"],
+            key=lambda c: (-(stats.get(c, {}).get("limit_up_ratio") or 0.0),
+                           stats.get(c, {}).get("member_count", 10 ** 9)),
+        )
+        tier_assign = {tier["concept"]: [] for tier in tiers}
+        assigned = {}
+        for concept in priority:
+            board_code = stats.get(concept, {}).get("board_code")
+            members = members_by_board.get(board_code) or []
             for m in members:
                 if m["code"] not in set(ml["strong"]):
                     continue
-                tier_stocks.append({
+                if m["code"] in assigned:
+                    continue
+                assigned[m["code"]] = concept
+                tier_assign[concept].append({
                     "code": m["code"], "name": m["name"], "pct": m.get("pct"),
                     "amount": m.get("amount"), "float_cap": m.get("float_cap"),
                     "limit_up": False, "streak": 0, "max_drawdown": 0.0,
                 })
-            tier_assign[tier["concept"]] = tier_stocks
 
         # 龙头：主线内连板最高、封板最早
         pool_by_code = {s["code"]: s for s in pool["stocks"]}
         leader_code = pick_leader(ml, pool_by_code, tier_assign, events_by_code)
 
+        roles_out = []
+        seen_roles = set()
         assist_edges = []
         for tier in tiers:
             tier_stocks = tier_assign[tier["concept"]]
@@ -308,6 +329,10 @@ def run(supabase, trade_date=None, dry_run=False):
                 role["tier_no"] = tier["tier_no"]
                 role["tier_role_tag"] = tier["role_tag"]
                 role["leader_code"] = leader_code
+                # 龙头可能同时出现在多个梯队的成分里，只保留一次角色记录
+                if code in seen_roles:
+                    continue
+                seen_roles.add(code)
                 roles_out.append(role)
 
         payload_mainlines.append({
@@ -376,6 +401,28 @@ def run(supabase, trade_date=None, dry_run=False):
     return payload
 
 
+def derive_members_from_concepts(stock_concepts, pool, boards):
+    """成分股接口不可用时的兜底：用涨停股的个股概念归属反推每个概念的涨停成员。
+
+    只覆盖涨停成员，因此强度分里的 limit_up_ratio 会偏高，
+    但主线聚合依赖的"强势股集合"仍然可用。
+    """
+    limitup_by_code = {s["code"]: s for s in pool["stocks"]}
+    members_by_board = {}
+    for code, boards_of_stock in (stock_concepts or {}).items():
+        info = limitup_by_code.get(code)
+        if not info:
+            continue
+        for board_code, _name in boards_of_stock:
+            entry = members_by_board.setdefault(board_code, [])
+            entry.append({
+                "code": info["code"], "name": info["name"], "pct": info["pct"],
+                "amount": info["amount"], "float_cap": info["float_cap"],
+                "turnover": info["turnover"],
+            })
+    return members_by_board
+
+
 def pick_leader(mainline, pool_by_code, tier_assign, events_by_code):
     """龙头：主线内连板数最高，同高度取封板最早，再取成交额大。"""
     candidates = []
@@ -432,7 +479,7 @@ def fetch_board_quotes():
 
 
 def fetch_pre_close(codes):
-    """昨收价。优先用批量行情的 f18（东财的昨收字段）。"""
+    """昨收价（f18）。用 ulist 接口，它比 clist 稳定，且能一次取 80 只。"""
     out = {}
     codes = list(codes)
     for i in range(0, len(codes), 80):
@@ -443,7 +490,7 @@ def fetch_pre_close(codes):
             "fields": "f12,f14,f18,f2",
             "secids": secids,
         }
-        data = lf.clist_json(params, timeout=20)
+        data = lf.http_json(lf.ULIST_URL, params, timeout=20)
         if not data or not isinstance(data.get("data"), dict):
             continue
         diff = data["data"].get("diff") or []

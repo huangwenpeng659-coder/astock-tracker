@@ -16,14 +16,18 @@ PARAMS = {
     # 板块过滤
     "min_concept_size": 10,
     "concept_blacklist": [
-        "昨日涨停", "昨日连板", "昨日触板", "昨日跌停", "融资融券", "MSCI",
-        "标准普尔", "富时罗素", "沪深300", "上证380", "中证500", "深证1000",
+        "昨日涨停", "昨日连板", "昨日触板", "昨日跌停", "昨日高振幅", "昨日换手",
+        "最近多板", "最近涨停", "近期新高", "近期新低", "历史新高", "历史新低",
+        "百日新高", "昨日放量大涨", "昨日放量下跌", "昨日活跃股", "昨日连板_含一字",
+        "融资融券", "转融券标的", "MSCI", "标准普尔", "富时罗素",
+        "沪深300", "上证380", "中证500", "深证1000", "上证50", "创业板指", "科创50",
         "机构重仓", "基金重仓", "社保重仓", "QFII重仓", "券商重仓", "信托重仓",
-        "预盈预增", "业绩预升", "高送转", "送转填权", "破净股", "低价股",
-        "百日新高", "近期新高", "近期新低", "历史新高", "历史新低",
+        "预盈预增", "业绩预升", "高送转", "送转填权", "破净股", "低价股", "高价股",
         "次新股", "创业板综", "科创板", "北交所", "AH股", "B股",
-        "转融券标的", "沪股通", "深股通", "标普", "MSCI中国",
-        "股权转让", "定增", "员工持股", "参股", "举牌", "摘帽", "st板块",
+        "沪股通", "深股通", "标普", "股权转让", "定增", "员工持股", "参股",
+        "举牌", "摘帽", "st板块", "同花顺", "东方财富", "融资余额",
+        "连续亏损", "连续盈利", "东方财富热股", "同花顺热股", "小盘股", "中盘股",
+        "大盘股", "微盘股", "白马股", "绩优股", "亏损股", "ST股",
     ],
     # 事件检测
     "surge_ret_3m": 0.02,
@@ -294,6 +298,8 @@ def merge_by_jaccard(strong_sets, threshold=None, max_size=None, min_strong=None
     min_strong = min_strong if min_strong is not None else PARAMS["min_strong_stocks"]
 
     concepts = list(strong_sets)
+    if not concepts:
+        return []
     parent = {c: c for c in concepts}
 
     def find(x):
@@ -316,7 +322,7 @@ def merge_by_jaccard(strong_sets, threshold=None, max_size=None, min_strong=None
         groups = defaultdict(list)
         for c in concepts:
             groups[find(c)].append(c)
-        if max(len(g) for g in groups.values()) <= max_size:
+        if groups and max(len(g) for g in groups.values()) <= max_size:
             break
         thr = PARAMS["jaccard_thr_large"]  # 过大则提高阈值重新切分
 

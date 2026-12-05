@@ -17,6 +17,7 @@ EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 CLIST_UT = "bd1d9ddb04089700cf9c27f6f7426281"
 
 CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+ULIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 SLIST_URL = "https://push2.eastmoney.com/api/qt/slist/get"
 ZTPOOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
@@ -194,6 +195,20 @@ def fetch_concept_boards():
     return boards
 
 
+def fetch_concept_names_by_codes(stock_concepts):
+    """用个股概念接口反推板块代码→名称。
+
+    概念板块列表接口（clist）被掐断时，个股概念接口仍然可用，
+    从涨停股的板块归属里就能拿到参与打分的板块名称。
+    """
+    names = {}
+    for boards in (stock_concepts or {}).values():
+        for code, name in boards:
+            if code and name and code not in names:
+                names[code] = name
+    return names
+
+
 def fetch_board_members(board_code, limit=200):
     """概念板块成分股（按涨幅倒序），返回 [{code,name,pct,amount,float_cap,turnover}]。"""
     params = {
@@ -224,7 +239,7 @@ def fetch_board_members(board_code, limit=200):
 
 
 def fetch_stock_concepts(code):
-    """单只股票所属的概念板块，返回 [board_code]。"""
+    """单只股票所属的概念板块，返回 [(board_code, board_name)]。"""
     params = {
         "ut": CLIST_UT, "fltt": "2", "invt": "2", "fields": "f12,f14",
         "secid": em_secid(code), "pn": "1", "pz": "100", "po": "1", "np": "1",
@@ -233,11 +248,12 @@ def fetch_stock_concepts(code):
     data = http_json(SLIST_URL, params, timeout=15, tries=3)
     if not data or not isinstance(data.get("data"), dict):
         return []
-    return [item.get("f12") for item in data["data"].get("diff") or [] if item.get("f12")]
+    return [(item.get("f12"), item.get("f14"))
+            for item in data["data"].get("diff") or [] if item.get("f12")]
 
 
 def fetch_stock_concepts_batch(codes, max_workers=8):
-    """批量取概念归属，返回 {code: [board_code]}。"""
+    """批量取概念归属，返回 {code: [(board_code, board_name)]}。"""
     result = {}
     codes = list(codes)
 

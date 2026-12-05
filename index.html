@@ -1481,8 +1481,8 @@ function lkEventTag(type){
   return `<span class="lk-tag ${m[0]}">${m[1]}</span>`;
 }
 
-function lkPanel(panel, opts){
-  const {name,tag,tagClass,pct,price,events,chartId,leadAt,arrowFrom,arrowTo,isLeader}=opts;
+function lkPanel(opts){
+  const {name,tag,tagClass,pct,price,events,chartId}=opts;
   const evChips=(events||[]).slice(-6).map(e=>
     `<span class="lk-chip" style="cursor:default">${lkEventTag(e.type)}<span class="t">${recapText(e.clock||'')}</span></span>`
   ).join('');
@@ -1615,8 +1615,10 @@ async function runLinkage(code){
 }
 
 function focusLinkage(code){
-  const c=linkageData&&linkageData.candidates.find(x=>x.code===code);
-  if(!c) return;
+  if(!linkageData) return;
+  const known=linkageData.candidates.some(x=>x.code===code)
+    ||linkageData.assists.some(x=>x.code===code);
+  if(!known) return;
   runLinkage(code);
 }
 
@@ -1700,8 +1702,8 @@ function drawAssistArrows(){
   d.assists.forEach((a,i)=>{
     const helperPanel=document.getElementById(`lk-panel-lk-chart-${i}`);
     if(!helperPanel) return;
-    const from=panelPoint(helperPanel,a.helper_ts);
-    const to=panelPoint(mainPanel,a.leader_ts);
+    const from=panelPoint(helperPanel,a.helper_ts,a.bars);
+    const to=panelPoint(mainPanel,a.leader_ts,linkageData.bars);
     if(!from||!to) return;
 
     const arrow=document.createElement('div');
@@ -1734,12 +1736,10 @@ function drawAssistArrows(){
 }
 
 /* 面板内某个时刻对应的横向像素位置（按时间在图内的相对位置近似） */
-function panelPoint(panel,clock){
-  if(!clock) return null;
+function panelPoint(panel,clock,bars){
+  if(!clock||!bars||!bars.length) return null;
   const chartEl=panel.querySelector('.lk-chart');
   if(!chartEl) return null;
-  const bars=linkageData.bars||[];
-  if(!bars.length) return null;
   const first=bars[0].t.slice(11,16);
   const last=bars[bars.length-1].t.slice(11,16);
   const span=(parseInt(last.slice(0,2),10)*60+parseInt(last.slice(3,5),10))-
