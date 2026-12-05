@@ -13,6 +13,7 @@
 <title>A股埋伏追踪终端</title>
 <script src="https://cdn.staticfile.org/echarts/5.4.3/echarts.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="linkage.js"></script>
 <style>
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 :root{
@@ -95,6 +96,31 @@ main{padding:12px}
 .radar-table th,.radar-table td{padding:7px 6px;border-bottom:1px solid rgba(30,42,66,.65);text-align:right;white-space:nowrap;vertical-align:top}
 .radar-table th{color:var(--sub);font-weight:500}
 .radar-table th:first-child,.radar-table td:first-child,.radar-table th:last-child,.radar-table td:last-child{text-align:left;white-space:normal}
+/* 联动复盘：竖屏分时联动 */
+.lk-search{display:flex;gap:8px;margin-top:4px}
+.lk-search input{flex:1;background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:14px;outline:none}
+.lk-search input:focus{border-color:var(--brand)}
+.lk-panel{position:relative;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:10px}
+.lk-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.lk-panel-name{font-size:16px;font-weight:700;display:flex;align-items:center;gap:6px}
+.lk-panel-price{font-size:22px;font-weight:700}
+.lk-chart{height:150px;margin-top:6px}
+.lk-tag{font-size:10px;padding:2px 7px;border-radius:6px;border:1px solid transparent;white-space:nowrap}
+.lk-tag.leader{background:rgba(245,185,66,.15);color:var(--gold);border-color:rgba(245,185,66,.35)}
+.lk-tag.helper{background:rgba(59,130,246,.15);color:#60a5fa;border-color:rgba(59,130,246,.35)}
+.lk-tag.second{background:rgba(239,68,68,.15);color:var(--up);border-color:rgba(239,68,68,.35)}
+.lk-tag.open{background:rgba(34,197,94,.15);color:var(--down);border-color:rgba(34,197,94,.35)}
+.lk-tag.plain{background:var(--card2);color:var(--sub);border-color:var(--border)}
+.lk-chip{display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border-radius:14px;font-size:11px;background:var(--card2);border:1px solid var(--border);color:var(--text);cursor:pointer;white-space:nowrap}
+.lk-chip:hover{border-color:var(--brand)}
+.lk-chip.active{background:rgba(59,130,246,.18);border-color:var(--brand);color:#93c5fd}
+.lk-chip .t{color:var(--gold);font-variant-numeric:tabular-nums}
+.lk-banner{background:linear-gradient(90deg,rgba(59,130,246,.16),rgba(139,92,246,.10));border:1px solid rgba(59,130,246,.32);border-radius:12px;padding:12px 14px;font-size:14px;font-weight:600;text-align:center}
+.lk-arrow{position:absolute;left:50%;width:2px;background:repeating-linear-gradient(to bottom,var(--gold) 0 6px,transparent 6px 12px);z-index:2;pointer-events:none}
+.lk-arrow-cap{position:absolute;left:50%;transform:translateX(-50%);color:var(--gold);font-size:11px;font-weight:700;z-index:2;pointer-events:none;text-shadow:0 1px 4px #000}
+.lk-note{font-size:11px;color:var(--sub);line-height:1.7}
+.lk-scroll{display:flex;gap:6px;overflow-x:auto;padding:8px 0;scrollbar-width:none}
+.lk-scroll::-webkit-scrollbar{display:none}
 .radar-reason{min-width:240px;max-width:380px;color:var(--sub);line-height:1.6}
 .radar-warning{color:var(--gold);font-size:10px;margin-top:3px}
 .radar-score{font-size:15px;font-weight:700;color:var(--gold)}
@@ -162,6 +188,7 @@ const VIEWS = [
   {id:'radar',name:'机会雷达',icon:'🎯'},
   {id:'limitup',name:'涨停复盘',icon:'📑'},
   {id:'limitup-live',name:'盘中雷达',icon:'⚡'},
+  {id:'linkage',name:'联动复盘',icon:'🔗'},
   {id:'dip',name:'低吸机会',icon:'🎣'},
   {id:'watchlist',name:'自选股',icon:'⭐'},
   {id:'tsignals',name:'做T信号',icon:'🔄'},
@@ -1436,6 +1463,296 @@ function renderLimitupRadar(){
   </div>${eventPanel}${themeCards}`;
 }
 
+/* ============ 联动复盘（主线·梯队·助攻） ============ */
+
+let linkageData = null;
+let linkageLoading = false;
+let linkageError = '';
+let linkageCode = '';
+let linkageCharts = [];
+
+function lkEventTag(type){
+  const map={
+    '急拉':['second','急拉'], '秒板':['second','秒板'], '封板':['second','封板'],
+    '继续拉升':['second','继续拉升'], '炸板':['open','炸板'], '开板':['open','开板'],
+    '打开跌停':['open','打开跌停'], '异动':['plain','异动'],
+  };
+  const m=map[type]||['plain',type];
+  return `<span class="lk-tag ${m[0]}">${m[1]}</span>`;
+}
+
+function lkPanel(panel, opts){
+  const {name,tag,tagClass,pct,price,events,chartId,leadAt,arrowFrom,arrowTo,isLeader}=opts;
+  const evChips=(events||[]).slice(-6).map(e=>
+    `<span class="lk-chip" style="cursor:default">${lkEventTag(e.type)}<span class="t">${recapText(e.clock||'')}</span></span>`
+  ).join('');
+  const pctCls=(pct||0)>=0?'up':'down';
+  return `<div class="lk-panel" id="lk-panel-${chartId}">
+    <div class="lk-panel-head">
+      <div class="lk-panel-name">${recapText(name)}${tag?`<span class="lk-tag ${tagClass||'plain'}">${recapText(tag)}</span>`:''}</div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <div class="lk-panel-price ${pctCls}">${price===null||price===undefined?'--':Number(price).toFixed(2)}</div>
+        <div class="${pctCls}" style="font-size:13px;font-weight:600">${(pct||0)>0?'+':''}${Number(pct||0).toFixed(2)}%</div>
+      </div>
+    </div>
+    <div class="lk-chart" id="${chartId}"></div>
+    ${evChips?`<div class="lk-scroll">${evChips}</div>`:''}
+  </div>`;
+}
+
+function renderLinkage(){
+  const head=`<div class="card">
+    <div class="card-title"><div class="t"><span class="dot" style="background:var(--brand);box-shadow:0 0 8px var(--brand)"></span>主线·梯队·助攻联动复盘</div></div>
+    <div class="lk-search">
+      <input id="lk-input" placeholder="输入 6 位股票代码，如 000158" onkeydown="if(event.key==='Enter')runLinkage()" style="flex:1;background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:14px;outline:none">
+      <button onclick="runLinkage()" style="background:linear-gradient(135deg,#1e3a8a,#2563eb);color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer">分析</button>
+    </div>
+    <div class="lk-note" style="margin-top:8px">输入一只股票，浏览器直连东财找出同概念板块的强势股，并用分钟线定位谁在它之前异动。数据全部实时抓取，不写入数据库。</div>
+  </div>`;
+
+  if(linkageError){
+    return head+`<div class="card"><div class="radar-warning">${recapText(linkageError)}</div></div>`;
+  }
+  if(linkageLoading){
+    return head+`<div class="card"><div class="loading">正在抓取同板块个股与分钟线...<br><span class="sub">需要若干次东财请求，请稍候</span></div></div>`;
+  }
+  if(!linkageData){
+    return head+`<div class="card">
+      <div class="card-title"><div class="t"><span class="dot"></span>当日涨停池（选一只开始）</div></div>
+      <div class="lk-scroll" id="lk-pool">${linkagePoolChips()}</div>
+      <div class="lk-note" style="margin-top:6px">点击任一涨停股开始联动分析。</div>
+    </div>`;
+  }
+
+  const d=linkageData;
+  const leaderAssist=d.assists[0];
+  const banner=leaderAssist
+    ? `<div class="lk-banner">${recapText(leaderAssist.helper_ts)} ${recapText(leaderAssist.name)} 先异动 → ${recapText(d.name)} 拉升（相差 ${leaderAssist.delta_minutes} 分钟）</div>`
+    : `<div class="lk-banner">${recapText(d.name)} 当日无同板块前序异动股</div>`;
+
+  const boardChips=d.boards.map(b=>`<span class="lk-chip" style="cursor:default">${recapText(b.name)}<span class="t">${b.strongCount}只</span></span>`).join('');
+
+  const assistChips=d.assists.map((a,i)=>
+    `<span class="lk-chip ${i===0?'active':''}" onclick="focusLinkage('${a.code}')">${recapText(a.name)}<span class="t">${recapText(a.helper_ts)}</span></span>`
+  ).join('');
+
+  const leaderPanel=lkPanel(null,{
+    name:d.name, tag:'主线标的', tagClass:'leader', pct:d.pct, price:d.price,
+    events:d.events, chartId:'lk-chart-main',
+  });
+
+  const helperPanels=d.assists.map((a,i)=>{
+    const panel=lkPanel(null,{
+      name:a.name, tag:i===0?'助攻':'助攻', tagClass:'helper', pct:a.pct, price:a.price,
+      events:a.events, chartId:`lk-chart-${i}`,
+    });
+    return panel;
+  }).join('');
+
+  const otherChips=d.candidates.filter(c=>!d.assists.some(a=>a.code===c.code)).map(c=>
+    `<span class="lk-chip" onclick="focusLinkage('${c.code}')">${recapText(c.name)}<span class="t">${(c.pct||0)>0?'+':''}${(c.pct||0).toFixed(2)}%</span></span>`
+  ).join('');
+
+  return head+`
+    <div class="card">
+      <div class="card-title">
+        <div class="t"><span class="dot" style="background:var(--up);box-shadow:0 0 8px var(--up)"></span>${recapText(d.name)} · 分时联动</div>
+        <span class="sub">${recapText(d.lastClock||'')} · ${d.bars.length} 根分钟线</span>
+      </div>
+      <div class="lk-scroll">${boardChips}</div>
+    </div>
+    ${banner}
+    ${assistChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot" style="background:var(--gold)"></span>助攻榜</div><span class="sub">按联动分排序</span></div>
+      <div class="lk-scroll">${assistChips}</div></div>`:''}
+    ${leaderPanel}
+    ${helperPanels}
+    ${otherChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot"></span>同板块其他强势股</div></div>
+      <div class="lk-scroll">${otherChips}</div></div>`:''}
+    <div class="notice">历史数据 · 仅供交流学习 · 不构成任何投资建议。助攻是时间先后与统计相关的事后归因，不代表因果关系；所有指标均存在固有局限性，投资有风险，决策需谨慎。</div>`;
+}
+
+function linkagePoolChips(){
+  if(!linkagePool||!linkagePool.length) return '<span class="sub">涨停池加载中...</span>';
+  return linkagePool.slice(0,30).map(s=>
+    `<span class="lk-chip" onclick="runLinkage('${s.code}')">${recapText(s.name)}<span class="t">${s.streak>1?s.streak+'板':'首板'}</span></span>`
+  ).join('');
+}
+
+let linkagePool = null;
+
+async function loadLinkagePool(){
+  if(linkagePool) return;
+  const day=todayStr().replace(/-/g,'');
+  const pool=await fetchLimitupPool(day);
+  if(pool&&pool.stocks.length){
+    linkagePool=pool.stocks;
+    if(cur==='linkage') render();
+  }
+}
+
+async function runLinkage(code){
+  const input=document.getElementById('lk-input');
+  const target=(code||(input&&input.value)||'').trim();
+  if(!/^\d{6}$/.test(target)){
+    linkageError='请输入 6 位股票代码';
+    render();
+    return;
+  }
+  linkageCode=target;
+  linkageLoading=true;
+  linkageError='';
+  linkageData=null;
+  render();
+  try{
+    const data=await analyzeLinkage(target);
+    linkageData=data;
+  }catch(e){
+    linkageError='分析失败：'+(e.message||String(e));
+  }finally{
+    linkageLoading=false;
+    render();
+  }
+}
+
+function focusLinkage(code){
+  const c=linkageData&&linkageData.candidates.find(x=>x.code===code);
+  if(!c) return;
+  runLinkage(code);
+}
+
+function renderLinkageCharts(){
+  if(linkageCharts.length){linkageCharts.forEach(c=>c.dispose&&c.dispose());linkageCharts=[];}
+  const d=linkageData;
+  if(!d||!window.echarts) return;
+
+  const main=document.getElementById('lk-chart-main');
+  if(main&&d.bars.length){
+    const chart=echarts.init(main);
+    linkChart(chart,d.bars,d.events,{});
+    linkageCharts.push(chart);
+  }
+  d.assists.forEach((a,i)=>{
+    const el=document.getElementById(`lk-chart-${i}`);
+    if(!el) return;
+    const bars=a.bars||[];
+    if(!bars.length) return;
+    const chart=echarts.init(el);
+    linkChart(chart,bars,a.events,{});
+    linkageCharts.push(chart);
+  });
+}
+
+function linkChart(chart,bars,events,opts){
+  const times=bars.map(b=>b.t.slice(11,16));
+  const closes=bars.map(b=>b.c);
+  let cumAmt=0,cumVol=0;
+  const vwaps=bars.map(b=>{cumAmt+=b.amt;cumVol+=b.v*100;return cumVol>0?+(cumAmt/cumVol).toFixed(2):b.c;});
+  const marks=(events||[]).map(e=>{
+    const idx=bars.findIndex(b=>b.t.slice(11,16)===e.clock);
+    if(idx<0) return null;
+    const isBuy=['急拉','秒板','封板','继续拉升'].includes(e.type);
+    return {
+      coord:[idx,bars[idx].c],
+      value:e.type,
+      symbol:'circle',
+      symbolSize:9,
+      itemStyle:{color:isBuy?'#ef4444':'#22c55e'},
+      label:{show:true,formatter:e.type,fontSize:9,color:'#e5edff',position:'top',distance:6},
+    };
+  }).filter(Boolean);
+  chart.setOption({
+    backgroundColor:'transparent',
+    animation:false,
+    grid:{left:52,right:52,top:22,bottom:20},
+    tooltip:{
+      trigger:'axis',
+      backgroundColor:'#131a29',borderColor:'#1e2a42',textStyle:{color:'#e5edff',fontSize:11},
+      formatter:function(params){
+        const i=params[0]&&params[0].dataIndex;
+        const b=bars[i];
+        if(!b) return '';
+        return `<b>${times[i]}</b><br>收 ${b.c.toFixed(2)}<br>高 ${b.h.toFixed(2)}<br>低 ${b.l.toFixed(2)}<br>均价 ${vwaps[i]}<br>量 ${(b.v/10000).toFixed(2)}万手`;
+      }
+    },
+    xAxis:{type:'category',data:times,boundaryGap:false,
+      axisLine:{lineStyle:{color:'#1e2a42'}},axisLabel:{color:'#7c8db5',fontSize:9,interval:Math.floor(times.length/5)}},
+    yAxis:{scale:true,axisLine:{lineStyle:{color:'#1e2a42'}},
+      axisLabel:{color:'#7c8db5',fontSize:9},
+      splitLine:{lineStyle:{color:'rgba(30,42,66,.5)',type:'dashed'}}},
+    series:[
+      {name:'价格',type:'line',data:closes,symbol:'none',
+       lineStyle:{width:1.6,color:'#e5edff'},
+       areaStyle:{color:'rgba(229,237,255,.06)'},
+       markPoint:{data:marks,symbolSize:9}},
+      {name:'均价线',type:'line',data:vwaps,symbol:'none',
+       lineStyle:{width:1,type:'dashed',color:'#f5b942'}},
+    ]
+  });
+}
+
+/* 助攻箭头：从助攻面板的异动点，向上连到主线标的的对应时间点 */
+function drawAssistArrows(){
+  const d=linkageData;
+  if(!d||!d.assists.length) return;
+  const mainPanel=document.getElementById('lk-panel-lk-chart-main');
+  if(!mainPanel) return;
+
+  d.assists.forEach((a,i)=>{
+    const helperPanel=document.getElementById(`lk-panel-lk-chart-${i}`);
+    if(!helperPanel) return;
+    const from=panelPoint(helperPanel,a.helper_ts);
+    const to=panelPoint(mainPanel,a.leader_ts);
+    if(!from||!to) return;
+
+    const arrow=document.createElement('div');
+    arrow.className='lk-arrow';
+    const cap=document.createElement('div');
+    cap.className='lk-arrow-cap';
+    cap.textContent=`助攻 ${a.name} ${a.helper_ts}`;
+
+    const wrap=helperPanel.parentElement;
+    wrap.appendChild(arrow);
+    wrap.appendChild(cap);
+
+    const place=()=>{
+      const hb=helperPanel.getBoundingClientRect();
+      const mb=mainPanel.getBoundingClientRect();
+      const wrapRect=wrap.getBoundingClientRect();
+      const top=mb.top-wrapRect.top;
+      const bottom=hb.bottom-wrapRect.top;
+      const x=from.x;
+      arrow.style.left=`${x}px`;
+      arrow.style.top=`${top}px`;
+      arrow.style.height=`${Math.max(0,bottom-top)}px`;
+      cap.style.left=`${x}px`;
+      cap.style.top=`${Math.max(0,top-20)}px`;
+    };
+    place();
+    requestAnimationFrame(place);
+    window.addEventListener('resize',place);
+  });
+}
+
+/* 面板内某个时刻对应的横向像素位置（按时间在图内的相对位置近似） */
+function panelPoint(panel,clock){
+  if(!clock) return null;
+  const chartEl=panel.querySelector('.lk-chart');
+  if(!chartEl) return null;
+  const bars=linkageData.bars||[];
+  if(!bars.length) return null;
+  const first=bars[0].t.slice(11,16);
+  const last=bars[bars.length-1].t.slice(11,16);
+  const span=(parseInt(last.slice(0,2),10)*60+parseInt(last.slice(3,5),10))-
+             (parseInt(first.slice(0,2),10)*60+parseInt(first.slice(3,5),10));
+  if(span<=0) return null;
+  const ct=parseInt(clock.slice(0,2),10)*60+parseInt(clock.slice(3,5),10);
+  const ft=parseInt(first.slice(0,2),10)*60+parseInt(first.slice(3,5),10);
+  const ratio=Math.min(1,Math.max(0,(ct-ft)/span));
+  const w=chartEl.clientWidth||1;
+  const left=chartEl.offsetLeft||0;
+  return {x:left+52+ratio*(w-52-52), ratio};
+}
+
 function renderDip(){
   const items=(dipData&&dipData.items)||[];
   if(!items.length){
@@ -1957,6 +2274,7 @@ async function render(){
   if(cur==='radar') v.innerHTML = banner+renderRadar();
   else if(cur==='limitup') v.innerHTML = banner+renderLimitupRecap();
   else if(cur==='limitup-live') v.innerHTML = banner+renderLimitupRadar();
+  else if(cur==='linkage') v.innerHTML = renderLinkage();
   else if(cur==='dip') v.innerHTML = banner+renderDip();
   else if(cur==='watchlist') v.innerHTML = banner+renderWatchlist();
   else if(cur==='tsignals') v.innerHTML = banner+renderTSignals();
@@ -1965,6 +2283,7 @@ async function render(){
   else if(cur==='backtest') v.innerHTML = banner+renderBacktest();
   else if(cur==='settings') v.innerHTML = banner+renderSettings();
   if(cur==='watchlist'){ updateQuoteDom(); initLiveChart(); }
+  if(cur==='linkage'){ renderLinkageCharts(); drawAssistArrows(); }
   window.scrollTo(0,0);
 }
 function go(id){
@@ -1972,6 +2291,7 @@ function go(id){
   render();
   if(id==='limitup-live'){ refreshLivePool(); refreshLimitupRadar(); }
   if(id==='limitup'){ refreshLivePool(); }
+  if(id==='linkage'){ loadLinkagePool(); }
   // 切回自选股时重新拉一次，避免看到打开页面时的旧快照
   if(id==='watchlist') Promise.all([loadWatchlist(),loadVolCheck()]).then(()=>{
     render();

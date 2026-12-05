@@ -1,7 +1,8 @@
-const CACHE_NAME = 'astock-tracker-v4';
+const CACHE_NAME = 'astock-tracker-v5';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
+  './linkage.js',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
