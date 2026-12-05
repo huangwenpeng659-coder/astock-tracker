@@ -293,7 +293,7 @@ def run(supabase, trade_date=None, dry_run=False):
                     "limit_up": False, "streak": 0, "max_drawdown": 0.0,
                 })
 
-        # 龙头：主线内连板最高、封板最早
+        # 龙头：主线内连板最高、封板最早（用于主线总览）
         pool_by_code = {s["code"]: s for s in pool["stocks"]}
         leader_code = pick_leader(ml, pool_by_code, tier_assign, events_by_code)
 
@@ -307,20 +307,24 @@ def run(supabase, trade_date=None, dry_run=False):
                     s["limit_up"] = True
                     s["streak"] = pool_by_code[s["code"]]["streak"]
                 s["max_drawdown"] = max_drawdown(feats_by_code.get(s["code"]) or [])
-            roles = lk.assign_roles(tier_stocks, leader_code, events_by_code, feats_by_code)
             concept = tier["concept"]
+            # 设计方案 6.5：自动模式下以「各梯队龙头」为目标股，而不是主线龙头。
+            # 主线龙头往往开盘即封板，任何同板块个股都不可能比它更早，
+            # 用主线龙头算助攻会恒为空。
+            tier_leader = pick_leader_in(tier_stocks, pool_by_code) or leader_code
+            roles = lk.assign_roles(tier_stocks, tier_leader, events_by_code, feats_by_code)
             candidates_for_assist = [
                 {"code": s["code"], "name": s["name"], "concepts": [concept]}
-                for s in tier_stocks if s["code"] != leader_code
+                for s in tier_stocks if s["code"] != tier_leader
             ]
             edges = lk.score_assists(
-                leader_code, events_by_code.get(leader_code, []),
+                tier_leader, events_by_code.get(tier_leader, []),
                 candidates_for_assist, feats_by_code, events_by_code,
                 shared_concepts=[concept],
             )
             for e in edges:
-                e["leader_code"] = leader_code
-                e["leader_name"] = roles.get(leader_code, {}).get("name", leader_code)
+                e["leader_code"] = tier_leader
+                e["leader_name"] = roles.get(tier_leader, {}).get("name", tier_leader)
                 e["concept"] = concept
                 e["tier_no"] = tier["tier_no"]
             assist_edges.extend(edges)
@@ -328,8 +332,8 @@ def run(supabase, trade_date=None, dry_run=False):
                 role["concept"] = concept
                 role["tier_no"] = tier["tier_no"]
                 role["tier_role_tag"] = tier["role_tag"]
-                role["leader_code"] = leader_code
-                # 龙头可能同时出现在多个梯队的成分里，只保留一次角色记录
+                role["leader_code"] = tier_leader
+                # 同一只票可能出现在多个梯队，只保留第一次的角色记录
                 if code in seen_roles:
                     continue
                 seen_roles.add(code)
@@ -421,6 +425,22 @@ def derive_members_from_concepts(stock_concepts, pool, boards):
                 "turnover": info["turnover"],
             })
     return members_by_board
+
+
+def pick_leader_in(tier_stocks, pool_by_code):
+    """梯队龙头：本梯队内连板数最高，同高度取封板最早，再取成交额大。"""
+    if not tier_stocks:
+        return None
+
+    def key(stock):
+        info = pool_by_code.get(stock["code"])
+        streak = info["streak"] if info else (stock.get("streak") or 0)
+        seal = info["first_seal"] if info else "99:99"
+        broken = info["broken_times"] if info else 0
+        amount = stock.get("amount") or 0
+        return (-streak, seal or "99:99", broken, -amount, stock["code"])
+
+    return sorted(tier_stocks, key=key)[0]["code"]
 
 
 def pick_leader(mainline, pool_by_code, tier_assign, events_by_code):
