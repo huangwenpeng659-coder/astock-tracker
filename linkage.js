@@ -31,6 +31,9 @@ const LinkageParams = {
     '举牌', '摘帽', 'st板块', '同花顺', '东方财富', '融资余额',
     '连续亏损', '连续盈利', '东方财富热股', '同花顺热股', '小盘股', '中盘股',
     '大盘股', '微盘股', '白马股', '绩优股', '亏损股', 'ST股',
+    '趋势股', '题材股', '昨日高换手', '高市盈率', '低市盈率', '中盘成长',
+    '大盘成长', '小盘成长', '中盘价值', '大盘价值', '小盘价值', '高市净率',
+    '低市净率', '高股息', '证金持股', '汇金持股', '地方国资', '央企改革',
   ],
 };
 
@@ -461,7 +464,21 @@ function scoreAssists(leaderCode, leaderEvents, candidates, featsByCode, eventsB
   return out.slice(0, P.assist_top_n);
 }
 
-/* ============ 主流程：给一只票找同板块助攻 ============ */
+function corrWith(leaderCode, peerCode, featsByCode) {
+  const leader = returns(featsByCode[leaderCode] || []);
+  const peer = returns(featsByCode[peerCode] || []);
+  if (leader.length < 20 || peer.length < 20) return 0;
+  let best = 0;
+  for (let lag = 0; lag <= 3; lag++) {
+    const a = leader.slice(lag);
+    const b = lag ? peer.slice(0, peer.length - lag) : peer;
+    const c = pearson(a, b);
+    if (Math.abs(c) > Math.abs(best)) best = c;
+  }
+  return best;
+}
+
+/* ============ 主流程：给一只票找同板块后排 ============= */
 
 /* 兜底方案：从涨停池反查同概念个股。
  * clist（板块成分股）在同一 IP 连续请求后会被掐断，
@@ -533,16 +550,25 @@ async function analyzeLinkage(code, name) {
     });
   }
 
+  // 候选池：同概念板块的成分股（含未涨停的后排），并记录每个候选与目标的
+  // 概念重合数——这是"市场关联性强"的第一个维度。
   let candidateMap = new Map();
   boards.forEach(b => {
-    b.strong.slice(0, 30).forEach(m => {
+    b.members.slice(0, 120).forEach(m => {
       if (m.code === code) return;
-      if (!candidateMap.has(m.code)) {
-        candidateMap.set(m.code, { code: m.code, name: m.name, pct: m.pct, concepts: [] });
+      let entry = candidateMap.get(m.code);
+      if (!entry) {
+        entry = {
+          code: m.code, name: m.name, pct: m.pct, amount: m.amount,
+          float_cap: m.float_cap, concepts: [], shared: 0,
+        };
+        candidateMap.set(m.code, entry);
       }
-      candidateMap.get(m.code).concepts.push(b.name);
+      if (!entry.concepts.includes(b.name)) entry.concepts.push(b.name);
     });
   });
+  // 概念重合越多，关联越强
+  candidateMap.forEach(e => { e.shared = e.concepts.length; });
 
   let usedFallback = false;
   if (candidateMap.size < 3) {
@@ -550,17 +576,24 @@ async function analyzeLinkage(code, name) {
     const peers = await peersFromLimitupPool(code, concepts);
     peers.forEach(p => {
       if (!candidateMap.has(p.code)) {
-        candidateMap.set(p.code, { code: p.code, name: p.name, pct: p.pct, concepts: p.concepts });
+        candidateMap.set(p.code, {
+          code: p.code, name: p.name, pct: p.pct, amount: p.amount,
+          float_cap: 0, concepts: p.concepts, shared: p.concepts.length,
+        });
       } else {
         p.concepts.forEach(c => {
           if (!candidateMap.get(p.code).concepts.includes(c)) candidateMap.get(p.code).concepts.push(c);
         });
+        candidateMap.get(p.code).shared = candidateMap.get(p.code).concepts.length;
       }
     });
   }
 
+  // 先按概念重合 + 涨幅取一批候选（涨幅太低的不值得拉分钟线）
   const candidates = Array.from(candidateMap.values())
-    .sort((a, b) => (b.pct || 0) - (a.pct || 0)).slice(0, 30);
+    .filter(c => (c.pct || 0) >= -3)
+    .sort((a, b) => (b.shared - a.shared) || ((b.pct || 0) - (a.pct || 0)))
+    .slice(0, 30);
 
   // 取这些票的分钟线与事件
   const allCodes = [code, ...candidates.map(c => c.code)];
@@ -592,11 +625,28 @@ async function analyzeLinkage(code, name) {
   const assists = scoreAssists(code, leaderEvents, candidates, featsByCode, eventsByCode,
     sharedConcepts);
 
+  // 关联后排：同概念 + 分时走势相关性强（不论是否涨停）
+  const related = candidates.map(c => {
+    const corr = corrWith(code, c.code, featsByCode);
+    const q = stockQuotes[c.code] || {};
+    const evs = eventsByCode[c.code] || [];
+    return {
+      code: c.code, name: c.name, pct: c.pct, price: q.f2,
+      shared: c.shared, corr,
+      concepts: c.concepts,
+      firstEvent: firstEventClock(evs),
+      limitUp: (q.f3 || 0) >= 9.8,
+      events: evs.map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
+      bars: barsMap[c.code] || [],
+    };
+  }).filter(c => c.corr > 0.25 || c.shared >= 2)
+    .sort((a, b) => (b.corr - a.corr) || (b.shared - a.shared) || ((b.pct || 0) - (a.pct || 0)));
+
   const leaderFeats = featsByCode[code] || [];
   const lastBar = leaderFeats[leaderFeats.length - 1];
   const targetQuote = stockQuotes[code] || {};
 
-  // 面板顺序：主线标的 → 助攻股 → 同板块其他强势股（保证没有助攻时也能看到同板块分时）
+  // 面板顺序：主线标的 → 助攻股 → 关联后排（保证没有助攻时也能看到同板块分时）
   const assistCodes = new Set(assists.map(a => a.code));
   const panels = [{
     code,
@@ -604,6 +654,7 @@ async function analyzeLinkage(code, name) {
     role: 'leader',
     pct: targetQuote.f3,
     price: targetQuote.f2,
+    preClose: preClose[code],
     events: leaderEvents.map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
     bars: barsMap[code] || [],
   }];
@@ -619,21 +670,24 @@ async function analyzeLinkage(code, name) {
       leader_ts: a.leader_ts,
       pct: q.f3,
       price: q.f2,
+      preClose: preClose[a.code],
       events: (eventsByCode[a.code] || []).map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
       bars: barsMap[a.code] || [],
     });
   });
   const peerSlots = Math.max(0, 3 - assists.length);
-  candidates.filter(c => !assistCodes.has(c.code)).slice(0, peerSlots).forEach(c => {
-    const q = stockQuotes[c.code] || {};
+  related.filter(c => !assistCodes.has(c.code)).slice(0, peerSlots).forEach(c => {
     panels.push({
       code: c.code,
       name: c.name,
       role: 'peer',
-      pct: q.f3,
-      price: q.f2,
-      events: (eventsByCode[c.code] || []).map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
-      bars: barsMap[c.code] || [],
+      corr: c.corr,
+      shared: c.shared,
+      pct: c.pct,
+      price: c.price,
+      preClose: preClose[c.code],
+      events: c.events,
+      bars: c.bars,
     });
   });
 
@@ -644,6 +698,11 @@ async function analyzeLinkage(code, name) {
     boards: boards.map(b => ({
       name: b.name, memberCount: b.memberCount,
       strongCount: b.strong.length, pct: b.pct,
+    })),
+    related: related.slice(0, 12).map(c => ({
+      code: c.code, name: c.name, pct: c.pct, price: c.price,
+      shared: c.shared, corr: c.corr, concepts: c.concepts,
+      firstEvent: c.firstEvent, limitUp: c.limitUp,
     })),
     candidates: candidates.slice(0, 12).map(c => {
       const q = stockQuotes[c.code] || {};

@@ -12,6 +12,8 @@ import requests
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 HEADERS = {"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}
+# 腾讯接口带上东财的 Referer 会返回 501，必须用自己的来源页
+TENCENT_HEADERS = {"User-Agent": UA, "Referer": "https://gu.qq.com/"}
 
 EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 CLIST_UT = "bd1d9ddb04089700cf9c27f6f7426281"
@@ -35,7 +37,7 @@ CLIST_MIRRORS = [
 ]
 
 
-def http_json(url, params, tries=4, timeout=20, backoff=1.5, mirrors=None):
+def http_json(url, params, tries=4, timeout=20, backoff=1.5, mirrors=None, headers=None):
     """带重试的 GET。失败返回 None 而不是抛异常，让上层决定是否致命。
 
     mirrors 里的域名依次尝试，用于绕开单域名被掐断的情况。
@@ -45,7 +47,8 @@ def http_json(url, params, tries=4, timeout=20, backoff=1.5, mirrors=None):
     for attempt in range(tries):
         target = hosts[attempt % len(hosts)]
         try:
-            resp = requests.get(target, params=params, timeout=timeout, headers=HEADERS)
+            resp = requests.get(target, params=params, timeout=timeout,
+                                headers=headers or HEADERS)
             resp.raise_for_status()
             resp.encoding = "utf-8"
             return resp.json()
@@ -341,7 +344,8 @@ def fetch_minute_bars_tencent(code):
     因此用相邻收盘价近似开高低。
     """
     symbol = ("sh" if str(code).startswith("6") else "sz") + str(code)
-    data = http_json(TENCENT_MINUTE_URL, {"code": symbol}, tries=3, timeout=15)
+    data = http_json(TENCENT_MINUTE_URL, {"code": symbol}, tries=3, timeout=15,
+                     headers=TENCENT_HEADERS)
     payload = ((data or {}).get("data") or {}).get(symbol) or {}
     rows = ((payload.get("data") or {}).get("data")) or []
     date = ((payload.get("data") or {}).get("date")) or ""

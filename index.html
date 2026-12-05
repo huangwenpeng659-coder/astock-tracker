@@ -104,7 +104,11 @@ main{padding:12px}
 .lk-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .lk-panel-name{font-size:16px;font-weight:700;display:flex;align-items:center;gap:6px}
 .lk-panel-price{font-size:22px;font-weight:700}
-.lk-chart{height:150px;margin-top:6px}
+.lk-chart{height:230px;margin-top:6px}
+.lk-chart .lk-ev-label{font-size:10px;font-weight:600;color:#e5edff;text-shadow:0 1px 3px #000;background:rgba(19,26,41,.85);padding:1px 4px;border-radius:4px}
+.lk-tag.leader{background:rgba(245,185,66,.15);color:var(--gold);border-color:rgba(245,185,66,.35)}
+.lk-tag.helper{background:rgba(59,130,246,.15);color:#60a5fa;border-color:rgba(59,130,246,.35)}
+.lk-tag.peer{background:rgba(139,92,246,.15);color:#a78bfa;border-color:rgba(139,92,246,.35)}
 .lk-tag{font-size:10px;padding:2px 7px;border-radius:6px;border:1px solid transparent;white-space:nowrap}
 .lk-tag.leader{background:rgba(245,185,66,.15);color:var(--gold);border-color:rgba(245,185,66,.35)}
 .lk-tag.helper{background:rgba(59,130,246,.15);color:#60a5fa;border-color:rgba(59,130,246,.35)}
@@ -1551,9 +1555,16 @@ function renderLinkage(){
     });
   }).join('');
 
-  const otherChips=d.candidates.slice(0,12).map(c=>
-    `<span class="lk-chip" onclick="focusLinkage('${c.code}')">${recapText(c.name)}<span class="t">${(c.pct||0)>0?'+':''}${(c.pct||0).toFixed(2)}%</span></span>`
-  ).join('');
+  const otherChips=(d.related||[]).slice(0,12).map(c=>{
+    const pctCls=(c.pct||0)>=0?'up':'down';
+    const tags=(c.concepts||[]).slice(0,2).map(x=>`<span class="lk-tag plain" style="font-size:9px">${recapText(x)}</span>`).join('');
+    return `<div class="lk-chip" onclick="focusLinkage('${c.code}')" style="gap:6px">
+      <span>${recapText(c.name)}</span>
+      <span class="${pctCls}" style="font-weight:600">${(c.pct||0)>0?'+':''}${(c.pct||0).toFixed(2)}%</span>
+      <span class="t">关联 ${(c.corr*100).toFixed(0)}%</span>
+      ${tags}
+    </div>`;
+  }).join('');
 
   return head+`
     <div class="card">
@@ -1567,8 +1578,9 @@ function renderLinkage(){
     ${assistChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot" style="background:var(--gold)"></span>助攻榜</div><span class="sub">按联动分排序</span></div>
       <div class="lk-scroll">${assistChips}</div></div>`:''}
     ${panelHtml}
-    ${otherChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot"></span>同板块其他强势股</div></div>
-      <div class="lk-scroll">${otherChips}</div></div>`:''}
+    ${otherChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot" style="background:var(--purple)"></span>关联后排</div><span class="sub">同概念 · 按分时相关性排序</span></div>
+      <div class="lk-scroll" style="flex-wrap:wrap">${otherChips}</div>
+      <div class="lk-note" style="margin-top:6px">相关性为目标股与后排个股 1 分钟收益率的相关系数，越高说明两者盘中节奏越同步。</div></div>`:''}
     <div class="notice">历史数据 · 仅供交流学习 · 不构成任何投资建议。助攻是时间先后与统计相关的事后归因，不代表因果关系；所有指标均存在固有局限性，投资有风险，决策需谨慎。</div>`;
 }
 
@@ -1618,7 +1630,8 @@ async function runLinkage(code){
 function focusLinkage(code){
   if(!linkageData) return;
   const known=linkageData.candidates.some(x=>x.code===code)
-    ||linkageData.assists.some(x=>x.code===code);
+    ||linkageData.assists.some(x=>x.code===code)
+    ||(linkageData.related||[]).some(x=>x.code===code);
   if(!known) return;
   runLinkage(code);
 }
@@ -1631,7 +1644,7 @@ function renderLinkageCharts(){
     const el=document.getElementById(`lk-chart-${i}`);
     if(!el||!p.bars||!p.bars.length) return;
     const chart=echarts.init(el);
-    linkChart(chart,p.bars,p.events,{});
+    linkChart(chart,p.bars,p.events,{preClose:p.preClose||d.preClose});
     linkageCharts.push(chart);
   });
 }
@@ -1641,43 +1654,74 @@ function linkChart(chart,bars,events,opts){
   const closes=bars.map(b=>b.c);
   let cumAmt=0,cumVol=0;
   const vwaps=bars.map(b=>{cumAmt+=b.amt;cumVol+=b.v*100;return cumVol>0?+(cumAmt/cumVol).toFixed(2):b.c;});
+
+  /* 只在图上标关键事件，并控制标签密度：
+   * 异动/继续拉升太频繁，只画点不写字；标签只给秒板/封板/开板/炸板/打开跌停，
+   * 且同类事件相邻 10 分钟内只标一次，避免糊成一片。 */
+  const KEY_EVENTS=['秒板','封板','开板','炸板','打开跌停'];
+  const lastLabeled={};
   const marks=(events||[]).map(e=>{
     const idx=bars.findIndex(b=>b.t.slice(11,16)===e.clock);
     if(idx<0) return null;
-    const isBuy=['急拉','秒板','封板','继续拉升'].includes(e.type);
+    const isKey=KEY_EVENTS.includes(e.type);
+    const up=['急拉','秒板','封板','继续拉升','异动'].includes(e.type);
+    if(!isKey) return {
+      coord:[idx,bars[idx].c],
+      symbol:'circle',symbolSize:5,
+      itemStyle:{color:up?'rgba(239,68,68,.75)':'rgba(34,197,94,.75)'},
+      label:{show:false},
+    };
+    const clockMin=parseInt(e.clock.slice(0,2),10)*60+parseInt(e.clock.slice(3,5),10);
+    const last=lastLabeled[e.type];
+    if(last!==undefined&&Math.abs(clockMin-last)<10){
+      return {coord:[idx,bars[idx].c],symbol:'circle',symbolSize:6,
+        itemStyle:{color:up?'#ef4444':'#22c55e'},label:{show:false}};
+    }
+    lastLabeled[e.type]=clockMin;
     return {
       coord:[idx,bars[idx].c],
-      value:e.type,
-      symbol:'circle',
-      symbolSize:9,
-      itemStyle:{color:isBuy?'#ef4444':'#22c55e'},
-      label:{show:true,formatter:e.type,fontSize:9,color:'#e5edff',position:'top',distance:6},
+      symbol:'circle',symbolSize:8,
+      itemStyle:{color:up?'#ef4444':'#22c55e',borderColor:'#0a0e17',borderWidth:1.5},
+      label:{show:true,formatter:e.type,position:'top',distance:8,
+        backgroundColor:'rgba(19,26,41,.85)',borderRadius:4,padding:[2,5],
+        color:'#e5edff',fontSize:10,fontWeight:600},
     };
   }).filter(Boolean);
   chart.setOption({
     backgroundColor:'transparent',
     animation:false,
-    grid:{left:52,right:52,top:22,bottom:20},
+    grid:{left:62,right:16,top:26,bottom:24},
     tooltip:{
       trigger:'axis',
+      axisPointer:{type:'cross',crossStyle:{color:'#7c8db5'},lineStyle:{color:'#7c8db5',type:'dashed'}},
       backgroundColor:'#131a29',borderColor:'#1e2a42',textStyle:{color:'#e5edff',fontSize:11},
       formatter:function(params){
         const i=params[0]&&params[0].dataIndex;
         const b=bars[i];
         if(!b) return '';
-        return `<b>${times[i]}</b><br>收 ${b.c.toFixed(2)}<br>高 ${b.h.toFixed(2)}<br>低 ${b.l.toFixed(2)}<br>均价 ${vwaps[i]}<br>量 ${(b.v/10000).toFixed(2)}万手`;
+        const pct=opts.preClose?((b.c/opts.preClose-1)*100):null;
+        return `<b>${times[i]}</b><br>收 ${b.c.toFixed(2)}${pct!==null?`（${pct>0?'+':''}${pct.toFixed(2)}%）`:''}<br>高 ${b.h.toFixed(2)} 低 ${b.l.toFixed(2)}<br>均价 ${vwaps[i]}<br>量 ${(b.v/10000).toFixed(2)}万手`;
       }
     },
     xAxis:{type:'category',data:times,boundaryGap:false,
-      axisLine:{lineStyle:{color:'#1e2a42'}},axisLabel:{color:'#7c8db5',fontSize:9,interval:Math.floor(times.length/5)}},
-    yAxis:{scale:true,axisLine:{lineStyle:{color:'#1e2a42'}},
-      axisLabel:{color:'#7c8db5',fontSize:9},
-      splitLine:{lineStyle:{color:'rgba(30,42,66,.5)',type:'dashed'}}},
+      axisLine:{lineStyle:{color:'#1e2a42'}},axisTick:{show:false},
+      axisLabel:{color:'#7c8db5',fontSize:10,interval:Math.max(1,Math.ceil(times.length/8)-1)}},
+    yAxis:{scale:true,axisLine:{show:false},axisTick:{show:false},
+      axisLabel:{color:'#7c8db5',fontSize:10,margin:10,
+        formatter:v=>Number(v).toFixed(2)},
+      splitLine:{lineStyle:{color:'rgba(30,42,66,.55)',type:'dashed'}}},
     series:[
-      {name:'价格',type:'line',data:closes,symbol:'none',
+      {name:'价格',type:'line',data:closes,symbol:'none',smooth:false,
        lineStyle:{width:1.6,color:'#e5edff'},
-       areaStyle:{color:'rgba(229,237,255,.06)'},
-       markPoint:{data:marks,symbolSize:9}},
+       areaStyle:{color:'rgba(229,237,255,.05)'},
+       markLine:opts.preClose?{
+         silent:true,symbol:'none',animation:false,
+         lineStyle:{color:'rgba(124,141,181,.5)',type:'dashed',width:1},
+         label:{show:true,position:'insideStartTop',formatter:'昨收 '+opts.preClose.toFixed(2),
+           color:'#7c8db5',fontSize:9},
+         data:[{yAxis:opts.preClose}]
+       }:undefined,
+       markPoint:{data:marks}},
       {name:'均价线',type:'line',data:vwaps,symbol:'none',
        lineStyle:{width:1,type:'dashed',color:'#f5b942'}},
     ]
@@ -1714,12 +1758,15 @@ function drawAssistArrows(){
       const hb=helperPanel.getBoundingClientRect();
       const mb=mainPanel.getBoundingClientRect();
       const wrapRect=wrap.getBoundingClientRect();
-      const top=mb.top-wrapRect.top;
-      const bottom=hb.bottom-wrapRect.top;
+      const top=mb.bottom-wrapRect.top;
+      const bottom=hb.top-wrapRect.top;
       const x=from.x;
+      const mid=top+(bottom-top)/2;
       arrow.style.left=`${x}px`;
-      arrow.style.top=`${top}px`;
+      arrow.style.top=`${Math.max(0,top)}px`;
       arrow.style.height=`${Math.max(0,bottom-top)}px`;
+      cap.style.left=`${x}px`;
+      cap.style.top=`${Math.max(0,mid-9)}px`;
       cap.style.left=`${x}px`;
       cap.style.top=`${Math.max(0,top-20)}px`;
     };
