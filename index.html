@@ -1536,20 +1536,22 @@ function renderLinkage(){
     `<span class="lk-chip ${i===0?'active':''}" onclick="focusLinkage('${a.code}')">${recapText(a.name)}<span class="t">${recapText(a.helper_ts)}</span></span>`
   ).join('');
 
-  const leaderPanel=lkPanel(null,{
-    name:d.name, tag:'主线标的', tagClass:'leader', pct:d.pct, price:d.price,
-    events:d.events, chartId:'lk-chart-main',
-  });
-
-  const helperPanels=d.assists.map((a,i)=>{
-    const panel=lkPanel(null,{
-      name:a.name, tag:i===0?'助攻':'助攻', tagClass:'helper', pct:a.pct, price:a.price,
-      events:a.events, chartId:`lk-chart-${i}`,
+  const panels=d.panels||[];
+  const roleTag={
+    leader:['主线标的','leader'],
+    assist:['助攻','helper'],
+    peer:['同板块','plain'],
+  };
+  const panelHtml=panels.map((p,i)=>{
+    const [tag,tagClass]=roleTag[p.role]||['','plain'];
+    const extra=p.role==='assist'&&p.delta_minutes!=null?` · 早 ${p.delta_minutes} 分钟`:'';
+    return lkPanel({
+      name:p.name+extra, tag, tagClass, pct:p.pct, price:p.price,
+      events:p.events, chartId:`lk-chart-${i}`,
     });
-    return panel;
   }).join('');
 
-  const otherChips=d.candidates.filter(c=>!d.assists.some(a=>a.code===c.code)).map(c=>
+  const otherChips=d.candidates.slice(0,12).map(c=>
     `<span class="lk-chip" onclick="focusLinkage('${c.code}')">${recapText(c.name)}<span class="t">${(c.pct||0)>0?'+':''}${(c.pct||0).toFixed(2)}%</span></span>`
   ).join('');
 
@@ -1564,8 +1566,7 @@ function renderLinkage(){
     ${banner}
     ${assistChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot" style="background:var(--gold)"></span>助攻榜</div><span class="sub">按联动分排序</span></div>
       <div class="lk-scroll">${assistChips}</div></div>`:''}
-    ${leaderPanel}
-    ${helperPanels}
+    ${panelHtml}
     ${otherChips?`<div class="card"><div class="card-title"><div class="t"><span class="dot"></span>同板块其他强势股</div></div>
       <div class="lk-scroll">${otherChips}</div></div>`:''}
     <div class="notice">历史数据 · 仅供交流学习 · 不构成任何投资建议。助攻是时间先后与统计相关的事后归因，不代表因果关系；所有指标均存在固有局限性，投资有风险，决策需谨慎。</div>`;
@@ -1626,20 +1627,11 @@ function renderLinkageCharts(){
   if(linkageCharts.length){linkageCharts.forEach(c=>c.dispose&&c.dispose());linkageCharts=[];}
   const d=linkageData;
   if(!d||!window.echarts) return;
-
-  const main=document.getElementById('lk-chart-main');
-  if(main&&d.bars.length){
-    const chart=echarts.init(main);
-    linkChart(chart,d.bars,d.events,{});
-    linkageCharts.push(chart);
-  }
-  d.assists.forEach((a,i)=>{
+  (d.panels||[]).forEach((p,i)=>{
     const el=document.getElementById(`lk-chart-${i}`);
-    if(!el) return;
-    const bars=a.bars||[];
-    if(!bars.length) return;
+    if(!el||!p.bars||!p.bars.length) return;
     const chart=echarts.init(el);
-    linkChart(chart,bars,a.events,{});
+    linkChart(chart,p.bars,p.events,{});
     linkageCharts.push(chart);
   });
 }
@@ -1695,22 +1687,24 @@ function linkChart(chart,bars,events,opts){
 /* 助攻箭头：从助攻面板的异动点，向上连到主线标的的对应时间点 */
 function drawAssistArrows(){
   const d=linkageData;
-  if(!d||!d.assists.length) return;
-  const mainPanel=document.getElementById('lk-panel-lk-chart-main');
+  if(!d||!d.panels||d.panels.length<2) return;
+  const mainPanel=document.getElementById('lk-panel-lk-chart-0');
   if(!mainPanel) return;
+  const leaderBars=(d.panels[0]&&d.panels[0].bars)||[];
 
-  d.assists.forEach((a,i)=>{
+  d.panels.forEach((p,i)=>{
+    if(p.role!=='assist') return;
     const helperPanel=document.getElementById(`lk-panel-lk-chart-${i}`);
     if(!helperPanel) return;
-    const from=panelPoint(helperPanel,a.helper_ts,a.bars);
-    const to=panelPoint(mainPanel,a.leader_ts,linkageData.bars);
+    const from=panelPoint(helperPanel,p.helper_ts,p.bars);
+    const to=panelPoint(mainPanel,p.leader_ts,leaderBars);
     if(!from||!to) return;
 
     const arrow=document.createElement('div');
     arrow.className='lk-arrow';
     const cap=document.createElement('div');
     cap.className='lk-arrow-cap';
-    cap.textContent=`助攻 ${a.name} ${a.helper_ts}`;
+    cap.textContent=`助攻 ${p.name} ${p.helper_ts}`;
 
     const wrap=helperPanel.parentElement;
     wrap.appendChild(arrow);

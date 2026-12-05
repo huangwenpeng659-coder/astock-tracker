@@ -596,6 +596,47 @@ async function analyzeLinkage(code, name) {
   const lastBar = leaderFeats[leaderFeats.length - 1];
   const targetQuote = stockQuotes[code] || {};
 
+  // 面板顺序：主线标的 → 助攻股 → 同板块其他强势股（保证没有助攻时也能看到同板块分时）
+  const assistCodes = new Set(assists.map(a => a.code));
+  const panels = [{
+    code,
+    name: name || targetQuote.f14 || code,
+    role: 'leader',
+    pct: targetQuote.f3,
+    price: targetQuote.f2,
+    events: leaderEvents.map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
+    bars: barsMap[code] || [],
+  }];
+  assists.forEach((a, idx) => {
+    const q = stockQuotes[a.code] || {};
+    panels.push({
+      code: a.code,
+      name: a.name,
+      role: 'assist',
+      score: a.score,
+      delta_minutes: a.delta_minutes,
+      helper_ts: a.helper_ts,
+      leader_ts: a.leader_ts,
+      pct: q.f3,
+      price: q.f2,
+      events: (eventsByCode[a.code] || []).map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
+      bars: barsMap[a.code] || [],
+    });
+  });
+  const peerSlots = Math.max(0, 3 - assists.length);
+  candidates.filter(c => !assistCodes.has(c.code)).slice(0, peerSlots).forEach(c => {
+    const q = stockQuotes[c.code] || {};
+    panels.push({
+      code: c.code,
+      name: c.name,
+      role: 'peer',
+      pct: q.f3,
+      price: q.f2,
+      events: (eventsByCode[c.code] || []).map(e => ({ type: e.type, clock: e.clock, strength: e.strength })),
+      bars: barsMap[c.code] || [],
+    });
+  });
+
   return {
     code,
     name: name || targetQuote.f14 || code,
@@ -625,6 +666,7 @@ async function analyzeLinkage(code, name) {
         bars: barsMap[a.code] || [],
       };
     }),
+    panels,
     bars: barsMap[code] || [],
     feats: leaderFeats,
     events: leaderEvents.map(e => ({ type: e.type, clock: e.clock, strength: e.strength, price: e.price })),
