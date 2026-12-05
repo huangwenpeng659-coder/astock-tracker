@@ -214,10 +214,18 @@ def detect_events(feats, limit_up, limit_down):
     return events
 
 
-def first_event_clock(events, kinds=("急拉", "封板", "秒板", "继续拉升", "异动")):
-    """一组事件中最早的时钟时间，用于梯队排序。"""
+def first_event_clock(events, kinds=("急拉", "封板", "秒板", "继续拉升")):
+    """一组事件中最早的时钟时间，用于梯队排序。
+
+    "异动"只在前述强事件都没有时才用：它由很小的涨幅触发，
+    开盘几分钟的噪音就会命中，若与强事件并列取最早，
+    会把所有助攻候选挤出 1~15 分钟窗口。
+    """
     times = [e["clock"] for e in events if e["type"] in kinds]
-    return min(times) if times else None
+    if times:
+        return min(times)
+    fallback = [e["clock"] for e in events if e["type"] == "异动"]
+    return min(fallback) if fallback else None
 
 
 # ===================== ① 概念强度打分 =====================

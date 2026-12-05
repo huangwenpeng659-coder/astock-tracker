@@ -175,14 +175,53 @@ async function fetchMinuteBars(code, period = '1', limit = 300) {
     fields2: 'f51,f52,f53,f54,f55,f56,f57,f58',
     ut: 'fa5fd1943c7b386f172d6893dbfba10b',
   });
-  if (!j || !j.data || !Array.isArray(j.data.klines)) return [];
-  return j.data.klines.map(line => {
-    const p = line.split(',');
-    return {
-      t: p[0], o: +p[1], c: +p[2], h: +p[3], l: +p[4],
-      v: +p[5], amt: +p[6],
-    };
-  }).filter(b => Number.isFinite(b.c) && b.c > 0);
+  if (j && j.data && Array.isArray(j.data.klines)) {
+    return j.data.klines.map(line => {
+      const p = line.split(',');
+      return {
+        t: p[0], o: +p[1], c: +p[2], h: +p[3], l: +p[4],
+        v: +p[5], amt: +p[6],
+      };
+    }).filter(b => Number.isFinite(b.c) && b.c > 0);
+  }
+  return fetchMinuteBarsTencent(code);
+}
+
+/* 腾讯分钟线兜底：东财 push2his 被掐断时使用，同样允许跨域。
+ * 腾讯给的是累计量，需要逐根做差；只有价格没有 OHLC，
+ * 因此用相邻收盘价近似开高低。 */
+async function fetchMinuteBarsTencent(code) {
+  const symbol = (String(code)[0] === '6' ? 'sh' : 'sz') + String(code);
+  const j = await emJson('https://web.ifzq.gtimg.cn/appstock/app/minute/query', {
+    code: symbol,
+  }, 2);
+  const payload = j && j.data && j.data[symbol];
+  if (!payload || !payload.data || !Array.isArray(payload.data.data)) return [];
+  const rows = payload.data.data;
+  const date = payload.data.date || '';
+  const out = [];
+  let prevVol = 0;
+  let prevClose = null;
+  rows.forEach(line => {
+    const p = line.trim().split(/\s+/);
+    if (p.length < 3) return;
+    const hhmm = p[0];
+    const price = parseFloat(p[1]);
+    const cumVol = parseFloat(p[2]);
+    if (!Number.isFinite(price) || price <= 0) return;
+    const vol = Math.max(0, cumVol - prevVol);
+    prevVol = cumVol;
+    const open = prevClose === null ? price : prevClose;
+    const high = Math.max(open, price);
+    const low = Math.min(open, price);
+    prevClose = price;
+    out.push({
+      t: `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)} ${hhmm.slice(0, 2)}:${hhmm.slice(2, 4)}`,
+      o: open, c: price, h: high, l: low,
+      v: vol, amt: vol * price,
+    });
+  });
+  return out;
 }
 
 /* ============ 特征与事件（与 linkage.py 一致） ============ */
@@ -290,9 +329,13 @@ function detectEvents(feats, limitUp, limitDown) {
 }
 
 function firstEventClock(events) {
-  const kinds = ['急拉', '封板', '秒板', '继续拉升', '异动'];
+  // "异动"只在前述强事件都没有时才用：它由很小的涨幅触发，开盘几分钟的噪音
+  // 就会命中，若与强事件并列取最早，会把所有助攻候选挤出 1~15 分钟窗口。
+  const kinds = ['急拉', '封板', '秒板', '继续拉升'];
   const times = events.filter(e => kinds.includes(e.type)).map(e => e.clock);
-  return times.length ? times.sort()[0] : null;
+  if (times.length) return times.sort()[0];
+  const fallback = events.filter(e => e.type === '异动').map(e => e.clock);
+  return fallback.length ? fallback.sort()[0] : null;
 }
 
 function clockDelta(later, earlier) {

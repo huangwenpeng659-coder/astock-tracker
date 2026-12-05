@@ -23,6 +23,7 @@ SLIST_URL = "https://push2.eastmoney.com/api/qt/slist/get"
 ZTPOOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
 ZBPOOL_URL = "https://push2ex.eastmoney.com/getTopicZBPool"
 DETAILS_URL = "https://push2.eastmoney.com/api/qt/stock/details/get"
+TENCENT_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 
 # clist 接口在同一 IP 连续请求后会被临时掐断，换镜像域名重试
 CLIST_MIRRORS = [
@@ -317,18 +318,57 @@ def fetch_minute_bars(code, period="1", limit=300, beg=None, end=None):
     if end:
         params["end"] = end
     data = http_json(KLINE_URL, params, timeout=20)
-    if not data or not isinstance(data.get("data"), dict):
+    if data and isinstance(data.get("data"), dict):
+        out = []
+        for line in data["data"].get("klines") or []:
+            parts = line.split(",")
+            if len(parts) < 7:
+                continue
+            out.append({
+                "t": parts[0],
+                "o": _f(parts[1]), "c": _f(parts[2]), "h": _f(parts[3]), "l": _f(parts[4]),
+                "v": _f(parts[5]), "amt": _f(parts[6]),
+            })
+        if out:
+            return out
+    return fetch_minute_bars_tencent(code)
+
+
+def fetch_minute_bars_tencent(code):
+    """腾讯分钟线兜底：东财 push2his 被掐断时使用。
+
+    腾讯给的是累计量，需要逐根做差；只有价格没有 OHLC，
+    因此用相邻收盘价近似开高低。
+    """
+    symbol = ("sh" if str(code).startswith("6") else "sz") + str(code)
+    data = http_json(TENCENT_MINUTE_URL, {"code": symbol}, tries=3, timeout=15)
+    payload = ((data or {}).get("data") or {}).get(symbol) or {}
+    rows = ((payload.get("data") or {}).get("data")) or []
+    date = ((payload.get("data") or {}).get("date")) or ""
+    if not rows or len(date) < 8:
         return []
     out = []
-    for line in data["data"].get("klines") or []:
-        parts = line.split(",")
-        if len(parts) < 7:
+    prev_vol = 0.0
+    prev_close = None
+    for line in rows:
+        parts = line.strip().split()
+        if len(parts) < 3:
             continue
+        hhmm = parts[0]
+        price = _f(parts[1])
+        cum_vol = _f(parts[2])
+        if price <= 0:
+            continue
+        vol = max(0.0, cum_vol - prev_vol)
+        prev_vol = cum_vol
+        open_price = price if prev_close is None else prev_close
         out.append({
-            "t": parts[0],
-            "o": _f(parts[1]), "c": _f(parts[2]), "h": _f(parts[3]), "l": _f(parts[4]),
-            "v": _f(parts[5]), "amt": _f(parts[6]),
+            "t": f"{date[:4]}-{date[4:6]}-{date[6:8]} {hhmm[:2]}:{hhmm[2:4]}",
+            "o": open_price, "c": price,
+            "h": max(open_price, price), "l": min(open_price, price),
+            "v": vol, "amt": vol * price,
         })
+        prev_close = price
     return out
 
 
